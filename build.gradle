@@ -67,6 +67,11 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+tasks.named('compileJava', JavaCompile) {
+    // MixinGradle 0.7 不将 refmap 纳入构建缓存输出，命中缓存会丢失 lumen.refmap.json。
+    outputs.doNotCacheIf('MixinGradle refmap is not tracked by Gradle build cache') { true }
+}
+
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
     jvmArgs '-Dfile.encoding=UTF-8'
