@@ -111,6 +111,7 @@ tasks.withType(Test).configureEach {
 }
 
 tasks.named('jar', Jar) {
+    from('LICENSE')
     manifest {
         attributes([
                 'Specification-Title'   : mod_name,

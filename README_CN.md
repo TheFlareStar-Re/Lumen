@@ -70,5 +70,5 @@ Lumen 使用按区域归属的并行光照引擎替换原版光照管线中的�
 
 ## 许可证与致谢
 
-- 本项目采用 **LGPLv3** 许可证。
+- 本项目采用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE) 许可证。
 - 基于 **DenisMasterHerobrine** 的 **Lucis** 开发与改进。
