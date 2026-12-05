@@ -1,0 +1,97 @@
+package cn.star.lumen.light.runtime;
+
+import cn.star.lumen.light.region.RegionBounds;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RuntimeRegionRoutingTest {
+    @Test
+    void routesBorderChangesToAllNeighboringCores() {
+        List<Long> keys = LumenRuntimeManager.affectedRegionKeys(0, 0, 1);
+        assertEquals(9, new HashSet<>(keys).size());
+        assertTrue(keys.contains(RegionBounds.regionKey(-1, -1)));
+        assertTrue(keys.contains(RegionBounds.regionKey(1, 1)));
+    }
+
+    @Test
+    void largerRegionsUseFloorDivisionAtNegativeCoordinates() {
+        assertEquals(new HashSet<>(List.of(
+                RegionBounds.regionKey(-4, -4), RegionBounds.regionKey(0, -4),
+                RegionBounds.regionKey(-4, 0), RegionBounds.regionKey(0, 0))),
+                new HashSet<>(LumenRuntimeManager.affectedRegionKeys(-1, -1, 4)));
+        assertEquals(List.of(RegionBounds.regionKey(0, 0)),
+                LumenRuntimeManager.affectedRegionKeys(2, 2, 4));
+    }
+
+    @Test
+    void blockPrecisionRoutingSkipsUnreachableNeighborRegions() {
+        // 区块 (0,0) 角格 (0,0)：距 (-1,0)、(0,-1)、(-1,-1) 均 <= 14，共 4 个区域。
+        List<Long> corner = LumenRuntimeManager.affectedRegionKeysForBlock(0, 0, 1);
+        assertEquals(4, new HashSet<>(corner).size());
+        assertTrue(corner.contains(RegionBounds.regionKey(0, 0)));
+        assertTrue(corner.contains(RegionBounds.regionKey(-1, 0)));
+        assertTrue(corner.contains(RegionBounds.regionKey(0, -1)));
+        assertTrue(corner.contains(RegionBounds.regionKey(-1, -1)));
+
+        // 区块 (0,0) 中心格 (8,8)：到 4 个对角区块的曼哈顿距离 > 14，仅命中十字 5 个区域。
+        List<Long> center = LumenRuntimeManager.affectedRegionKeysForBlock(8, 8, 1);
+        assertEquals(5, new HashSet<>(center).size());
+        assertTrue(center.contains(RegionBounds.regionKey(0, 0)));
+        assertTrue(center.contains(RegionBounds.regionKey(-1, 0)));
+        assertTrue(center.contains(RegionBounds.regionKey(1, 0)));
+        assertTrue(center.contains(RegionBounds.regionKey(0, -1)));
+        assertTrue(center.contains(RegionBounds.regionKey(0, 1)));
+
+        // 边界距离 14 vs 15 验证（到 x=-1 边界距离）。
+        assertTrue(LumenRuntimeManager.affectedRegionKeysForBlock(13, 8, 1).contains(RegionBounds.regionKey(-1, 0)));
+        assertFalse(LumenRuntimeManager.affectedRegionKeysForBlock(14, 8, 1).contains(RegionBounds.regionKey(-1, 0)));
+
+        // 负坐标角格 (-1,-1) 同样精确为 4 个区域。
+        assertEquals(4, new HashSet<>(LumenRuntimeManager.affectedRegionKeysForBlock(-1, -1, 1)).size());
+
+        // 4x4 region 内部格不扩散到相邻 region。
+        assertEquals(List.of(RegionBounds.regionKey(0, 0)),
+                LumenRuntimeManager.affectedRegionKeysForBlock(32, 32, 4));
+    }
+
+    @Test
+    void concurrentDrainDoesNotLoseAcceptedUpdates() throws Exception {
+        RuntimeUpdateQueue queue = new RuntimeUpdateQueue(100_000, 100_000);
+        int updates = 20_000;
+        CountDownLatch start = new CountDownLatch(1);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var producer = executor.submit(() -> {
+                start.await();
+                for (int i = 0; i < updates; i++) {
+                    assertTrue(queue.enqueue(0, i, 0, 0, null, null));
+                }
+                return null;
+            });
+            start.countDown();
+            int drained = 0;
+            Map<Long, RuntimeRegionBatch> batches = new HashMap<>();
+            while (!producer.isDone()) {
+                batches.clear();
+                queue.drainTo(batches);
+                drained += batches.values().stream().mapToInt(RuntimeRegionBatch::queuedChangeCount).sum();
+            }
+            producer.get();
+            batches.clear();
+            queue.drainTo(batches);
+            drained += batches.values().stream().mapToInt(RuntimeRegionBatch::queuedChangeCount).sum();
+            assertEquals(updates, drained);
+            assertTrue(queue.isEmpty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+}
