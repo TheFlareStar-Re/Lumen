@@ -93,6 +93,7 @@ tasks.named('processResources', ProcessResources) {
 }
 
 tasks.named('jar', Jar) {
+    from('LICENSE')
     manifest {
         attributes([
                 'Specification-Title'   : mod_name,

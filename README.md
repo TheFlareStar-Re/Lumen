@@ -73,5 +73,5 @@ Build output: `build/libs/lumen-forge-1.20.1-1.0.0.jar`.
 
 ## License & Credits
 
-- Licensed under **LGPLv3**.
+- Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).
 - Based on **Lucis** by **DenisMasterHerobrine**.
