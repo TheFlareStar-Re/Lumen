@@ -5,10 +5,15 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "cn.star.lumen.mixin.LumenMixinPlugin",
   "mixins": [
+    "BlockDataLayerStorageMapMixin",
     "ChunkMapAccessor",
+    "DataLayerStorageMapMixin",
+    "LayerLightSectionStorageMixin",
     "LevelChunkMixin",
     "ServerLevelMixin",
     "ServerChunkCacheMixin",
+    "SkyDataLayerStorageMapMixin",
+    "SkyLightSectionStorageMixin",
     "ThreadedLevelLightEngineMixin",
     "WorldGenRegionMixin",
     "compat.sable.SableServerLevelAccessor"

@@ -498,11 +498,9 @@ public final class LumenRuntimeManager implements AutoCloseable {
 
     private void flushCommits(ThreadedLevelLightEngine lightEngine) {
         LumenLightPublisher publisher = (LumenLightPublisher) lightEngine;
-        boolean any = false;
         RuntimeCommit commit;
         while ((commit = commitQueue.poll()) != null) {
             LumenRelightResult result = commit.result();
-            any = true;
             LumenBenchmarkSupport.count("lumen.runtime.commit.results");
             LumenBenchmarkSupport.count("lumen.runtime.commit.sections", result.sections().size());
             RuntimeCommit current = commit;
@@ -522,9 +520,6 @@ public final class LumenRuntimeManager implements AutoCloseable {
                 updateQueue.enqueueFullRelight(current.state().data().bounds.coreRegionKey(), 1);
                 throw failure;
             }
-        }
-        if (any) {
-            lightEngine.tryScheduleUpdate();
         }
     }
 

@@ -27,6 +27,15 @@ final class LumenNeoForgeConfig {
     private static final ModConfigSpec.BooleanValue ENABLE_BLOCK = BUILDER.define("enableBlock", true);
     private static final ModConfigSpec.BooleanValue VERBOSE_LOGGING = BUILDER.define("verboseLogging", false);
     private static final ModConfigSpec.BooleanValue DEBUG = BUILDER.define("debug", false);
+    private static final ModConfigSpec.LongValue PUBLISH_COALESCE_NANOS = BUILDER
+            .comment("Publish coalesce window in nanoseconds before draining light tasks.")
+            .defineInRange("publishCoalesceNanos", 5_000_000L, 0L, 50_000_000L);
+    private static final ModConfigSpec.IntValue PUBLISH_FLUSH_THRESHOLD = BUILDER
+            .comment("Pending publish task count threshold that triggers an immediate drain.")
+            .defineInRange("publishFlushThreshold", 32, 1, 1000);
+    private static final ModConfigSpec.BooleanValue INCREMENTAL_SECTION_SWAP = BUILDER
+            .comment("Use incremental section map sync instead of cloning the full light map on swap.")
+            .define("incrementalSectionSwap", true);
 
     private static final ModConfigSpec SPEC = BUILDER.build();
 
@@ -59,7 +68,10 @@ final class LumenNeoForgeConfig {
                 ENABLE_SKY.getAsBoolean(),
                 ENABLE_BLOCK.getAsBoolean(),
                 VERBOSE_LOGGING.getAsBoolean(),
-                DEBUG.getAsBoolean()
+                DEBUG.getAsBoolean(),
+                PUBLISH_COALESCE_NANOS.getAsLong(),
+                PUBLISH_FLUSH_THRESHOLD.getAsInt(),
+                INCREMENTAL_SECTION_SWAP.getAsBoolean()
         );
     }
 }

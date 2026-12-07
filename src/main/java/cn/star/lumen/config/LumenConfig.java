@@ -23,6 +23,9 @@ public final class LumenConfig {
     public static boolean enableBlock = true;
     public static boolean verboseLogging = false;
     public static boolean debug = false;
+    public static long publishCoalesceNanos = 5_000_000L;
+    public static int publishFlushThreshold = 32;
+    public static boolean incrementalSectionSwap = true;
 
     private LumenConfig() {
     }
@@ -59,7 +62,10 @@ public final class LumenConfig {
                 booleanValue(properties, "enableSky", true),
                 booleanValue(properties, "enableBlock", true),
                 booleanValue(properties, "verboseLogging", false),
-                booleanValue(properties, "debug", false)
+                booleanValue(properties, "debug", false),
+                longValue(properties, "publishCoalesceNanos", 5_000_000L, 0L, 50_000_000L),
+                intValue(properties, "publishFlushThreshold", 32, 1, 1000),
+                booleanValue(properties, "incrementalSectionSwap", true)
         );
     }
 
@@ -79,6 +85,20 @@ public final class LumenConfig {
                              boolean enableWorldgenValue, boolean enableRuntimeValue,
                              boolean enableSkyValue, boolean enableBlockValue,
                              boolean verboseLoggingValue, boolean debugValue) {
+        apply(enabledValue, regionChunksValue, haloChunksValue, maxBatchChunksValue, maxCachedRegionsValue,
+                cacheBudgetMBValue, regionIdleTimeoutSecondsValue, enableWorldgenValue, enableRuntimeValue,
+                enableSkyValue, enableBlockValue, verboseLoggingValue, debugValue,
+                publishCoalesceNanos, publishFlushThreshold, incrementalSectionSwap);
+    }
+
+    public static void apply(boolean enabledValue, int regionChunksValue, int haloChunksValue,
+                             int maxBatchChunksValue, int maxCachedRegionsValue,
+                             int cacheBudgetMBValue, int regionIdleTimeoutSecondsValue,
+                             boolean enableWorldgenValue, boolean enableRuntimeValue,
+                             boolean enableSkyValue, boolean enableBlockValue,
+                             boolean verboseLoggingValue, boolean debugValue,
+                             long publishCoalesceNanosValue, int publishFlushThresholdValue,
+                             boolean incrementalSectionSwapValue) {
         enabled = enabledValue;
         regionChunks = clamp(regionChunksValue, 1, 16);
         haloChunks = clamp(haloChunksValue, 0, 2);
@@ -92,6 +112,9 @@ public final class LumenConfig {
         enableBlock = enableBlockValue;
         verboseLogging = verboseLoggingValue;
         debug = debugValue;
+        publishCoalesceNanos = clampLong(publishCoalesceNanosValue, 0L, 50_000_000L);
+        publishFlushThreshold = clamp(publishFlushThresholdValue, 1, 1000);
+        incrementalSectionSwap = incrementalSectionSwapValue;
         applySystemOverrides();
     }
 
@@ -112,6 +135,9 @@ public final class LumenConfig {
                 overrideInt("lumen.runtime.regionIdleTimeoutSeconds",
                         overrideInt("lumen.regionIdleTimeoutSeconds", regionIdleTimeoutSeconds)),
                 0, 3600);
+        publishCoalesceNanos = clampLong(overrideLong("lumen.publish.coalesceNanos", publishCoalesceNanos), 0L, 50_000_000L);
+        publishFlushThreshold = clamp(overrideInt("lumen.publish.flushThreshold", publishFlushThreshold), 1, 1000);
+        incrementalSectionSwap = overrideBoolean("lumen.incrementalSectionSwap", incrementalSectionSwap);
     }
 
     public static long cacheBudgetBytes() {
@@ -142,6 +168,9 @@ public final class LumenConfig {
         properties.setProperty("enableBlock", "true");
         properties.setProperty("verboseLogging", "false");
         properties.setProperty("debug", "false");
+        properties.setProperty("publishCoalesceNanos", "5000000");
+        properties.setProperty("publishFlushThreshold", "32");
+        properties.setProperty("incrementalSectionSwap", "true");
         return properties;
     }
 
@@ -180,6 +209,34 @@ public final class LumenConfig {
     }
 
     private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static long longValue(Properties properties, String key, long fallback, long min, long max) {
+        String value = properties.getProperty(key);
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        try {
+            return clampLong(Long.parseLong(value.trim()), min, max);
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static long overrideLong(String key, long current) {
+        String value = System.getProperty(key);
+        if (value == null || value.isBlank()) {
+            return current;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ignored) {
+            return current;
+        }
+    }
+
+    private static long clampLong(long value, long min, long max) {
         return Math.max(min, Math.min(max, value));
     }
 }

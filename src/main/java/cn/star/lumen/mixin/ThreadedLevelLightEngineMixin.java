@@ -1,9 +1,11 @@
 package cn.star.lumen.mixin;
 
+import cn.star.lumen.config.LumenConfig;
 import cn.star.lumen.light.engine.LumenServices;
 import cn.star.lumen.light.runtime.LumenLightPublisher;
 import cn.star.lumen.light.runtime.LumenRelightResult;
 import cn.star.lumen.light.runtime.LumenSectionData;
+import cn.star.lumen.light.runtime.PublishCoalesceController;
 import cn.star.lumen.test.LumenBenchmarkSupport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -29,15 +31,11 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
 
 @Mixin(ThreadedLevelLightEngine.class)
 public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine implements LumenLightPublisher {
-    @Unique
-    private static final long LUMEN_PUBLISH_COALESCE_NANOS = 250_000L;
-
     @Unique
     private LightChunkGetter lumen$chunkSource;
     @Unique
@@ -57,7 +55,7 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
     @Unique
     private final HashSet<LumenLightNotification> lumen$pendingLightNotificationKeys = new HashSet<>(1000);
     @Unique
-    private final AtomicBoolean lumen$publishScheduled = new AtomicBoolean();
+    private final PublishCoalesceController lumen$publishCoalescer = new PublishCoalesceController();
     @Unique
     private final ThreadLocal<Long> lumen$checkBlockStartedAt = new ThreadLocal<>();
 
@@ -94,7 +92,6 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                     LumenBenchmarkSupport.recordSince("lumen.light_chunk.compute", startedAt);
                     long publishStartedAt = LumenBenchmarkSupport.start();
                     CompletableFuture<Void> published = lumen$publishAsync(result, chunkPos.x, chunkPos.z);
-                    ((ThreadedLevelLightEngine) (Object) this).tryScheduleUpdate();
                     return published.thenApply(ignored -> {
                         LumenBenchmarkSupport.recordSince("lumen.light_chunk.publish_wait", publishStartedAt);
                         chunk.setLightCorrect(true);
@@ -139,11 +136,22 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
         lumen$publishTracked(result, expectedChunk, valid);
     }
 
+    @Inject(method = "close", at = @At("HEAD"))
+    private void lumen$onClose(CallbackInfo ci) {
+        long action;
+        synchronized (this.lumen$publishLock) {
+            action = this.lumen$publishCoalescer.onClose(this.lumen$pendingLightTasks.size());
+        }
+        lumen$dispatchCoalesceAction(action, 0L);
+    }
+
     @Override
     public CompletableFuture<Void> lumen$publishTracked(LumenRelightResult result, LightChunk expectedChunk,
                                                        java.util.function.BooleanSupplier valid) {
         CompletableFuture<Void> completion = new CompletableFuture<>();
         this.lumen$taskMailbox.tell(() -> {
+            long coalesceNanos = LumenConfig.publishCoalesceNanos;
+            long action;
             synchronized (this.lumen$publishLock) {
                 this.lumen$pendingLightTasks.addLast(new LumenQueuedLightTask(
                         () -> {
@@ -151,8 +159,10 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                                 lumen$publishDirect(result, expectedChunk);
                             }
                         }, completion));
+                action = this.lumen$publishCoalescer.onTasksQueued(
+                        this.lumen$pendingLightTasks.size(), coalesceNanos, LumenConfig.publishFlushThreshold);
             }
-            lumen$schedulePublishDrain();
+            lumen$dispatchCoalesceAction(action, coalesceNanos);
         });
         return completion;
     }
@@ -238,21 +248,32 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
     @Unique
     private void lumen$enqueueLightTask(int chunkX, int chunkZ, IntSupplier queueLevel, Runnable preTask, CompletableFuture<Void> completion) {
         this.lumen$sorterMailbox.tell(ChunkTaskPriorityQueueSorter.message(() -> {
+            long coalesceNanos = LumenConfig.publishCoalesceNanos;
+            long action;
             synchronized (this.lumen$publishLock) {
                 this.lumen$pendingLightTasks.addLast(new LumenQueuedLightTask(preTask, completion));
                 LumenBenchmarkSupport.count("lumen.publish_batch.queued");
+                action = this.lumen$publishCoalescer.onTasksQueued(
+                        this.lumen$pendingLightTasks.size(), coalesceNanos, LumenConfig.publishFlushThreshold);
             }
-            lumen$schedulePublishDrain();
+            lumen$dispatchCoalesceAction(action, coalesceNanos);
         }, ChunkPos.asLong(chunkX, chunkZ), queueLevel));
     }
 
     @Unique
-    private void lumen$schedulePublishDrain() {
-        if (this.lumen$taskMailbox == null || !this.lumen$publishScheduled.compareAndSet(false, true)) {
+    private void lumen$dispatchCoalesceAction(long action, long coalesceNanos) {
+        if (action == PublishCoalesceController.ACTION_NONE || this.lumen$taskMailbox == null) {
             return;
         }
-        CompletableFuture.delayedExecutor(LUMEN_PUBLISH_COALESCE_NANOS, TimeUnit.NANOSECONDS)
-                .execute(() -> this.lumen$taskMailbox.tell(this::lumen$drainQueuedLightTasks));
+        if (action == PublishCoalesceController.ACTION_IMMEDIATE) {
+            this.lumen$taskMailbox.tell(this::lumen$drainQueuedLightTasks);
+            return;
+        }
+        CompletableFuture.delayedExecutor(coalesceNanos, TimeUnit.NANOSECONDS).execute(() -> {
+            if (this.lumen$publishCoalescer.tryFireDelayed(action)) {
+                this.lumen$taskMailbox.tell(this::lumen$drainQueuedLightTasks);
+            }
+        });
     }
 
     @Unique
@@ -295,14 +316,13 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
             batch.clear();
             this.lumen$pendingLightNotifications.clear();
             this.lumen$pendingLightNotificationKeys.clear();
-            this.lumen$publishScheduled.set(false);
-            boolean hasMore;
+            long coalesceNanos = LumenConfig.publishCoalesceNanos;
+            long action;
             synchronized (this.lumen$publishLock) {
-                hasMore = !this.lumen$pendingLightTasks.isEmpty();
+                action = this.lumen$publishCoalescer.onDrainFinished(
+                        this.lumen$pendingLightTasks.size(), coalesceNanos, LumenConfig.publishFlushThreshold);
             }
-            if (hasMore) {
-                lumen$schedulePublishDrain();
-            }
+            lumen$dispatchCoalesceAction(action, coalesceNanos);
         }
     }
 
