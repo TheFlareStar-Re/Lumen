@@ -16,6 +16,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
 
+import javax.annotation.Nullable;
 import java.util.List;
 
 public final class LumenRelighter {
@@ -103,6 +104,13 @@ public final class LumenRelighter {
     public PreparedRuntimeRegion prepareRuntimeRegion(LightChunkGetter getter, RuntimeRegionState state,
                                                        LightChunk coreChunk, RuntimeRegionBatch batch,
                                                        java.util.Map<Long, LightChunk> sources) {
+        return prepareRuntimeRegion(getter, state, coreChunk, batch, sources, null);
+    }
+
+    public PreparedRuntimeRegion prepareRuntimeRegion(LightChunkGetter getter, RuntimeRegionState state,
+                                                       LightChunk coreChunk, RuntimeRegionBatch batch,
+                                                       java.util.Map<Long, LightChunk> sources,
+                                                       @Nullable PublishedSectionLookup publishedLookup) {
         RegionLightData data = state.data();
         boolean full = batch.fullRelight() || !state.initializedForSources(sources);
         RuntimeLightChangeBuffer changes = new RuntimeLightChangeBuffer(batch.queuedChangeCount());
@@ -115,7 +123,7 @@ public final class LumenRelighter {
         } else {
             materializeChanges(getter, data, batch.changes(), changes);
         }
-        return new PreparedRuntimeRegion(state, coreChunk, sources, changes, full, state.epoch(), snapshot);
+        return new PreparedRuntimeRegion(state, coreChunk, sources, changes, full, state.epoch(), snapshot, publishedLookup);
     }
 
     public List<LumenRelightResult> relightPreparedRuntimeRegion(PreparedRuntimeRegion prepared,
@@ -131,7 +139,7 @@ public final class LumenRelighter {
                 blockLightEngine.compute(data);
             }
             state.complete(prepared.epoch(), prepared.coreChunk(), prepared.sources());
-            List<LumenRelightResult> results = publishEngine.publishRegion(data);
+            List<LumenRelightResult> results = publishEngine.publishRegion(data, prepared.publishedLookup());
             data.clearDirty();
             return results;
         }
@@ -173,7 +181,7 @@ public final class LumenRelighter {
         }
         LumenBenchmarkSupport.recordSince("lumen.stage.runtime.incremental.block", startedAt);
         startedAt = LumenBenchmarkSupport.start();
-        List<LumenRelightResult> results = publishEngine.publishRegion(data);
+        List<LumenRelightResult> results = publishEngine.publishRegion(data, prepared.publishedLookup());
         LumenBenchmarkSupport.recordSince("lumen.stage.runtime.incremental.publish", startedAt);
         countPublished("lumen.runtime.incremental", results);
         data.clearDirty();
@@ -258,7 +266,14 @@ public final class LumenRelighter {
     public record PreparedRuntimeRegion(RuntimeRegionState state, LightChunk coreChunk,
                                         java.util.Map<Long, LightChunk> sources,
                                         RuntimeLightChangeBuffer changes, boolean full, long epoch,
-                                        RuntimeRegionSnapshot snapshot) {
+                                        RuntimeRegionSnapshot snapshot,
+                                        @Nullable PublishedSectionLookup publishedLookup) {
+        public PreparedRuntimeRegion(RuntimeRegionState state, LightChunk coreChunk,
+                                     java.util.Map<Long, LightChunk> sources,
+                                     RuntimeLightChangeBuffer changes, boolean full, long epoch,
+                                     RuntimeRegionSnapshot snapshot) {
+            this(state, coreChunk, sources, changes, full, epoch, snapshot, null);
+        }
     }
 
     private void countPublished(String prefix, List<LumenRelightResult> results) {

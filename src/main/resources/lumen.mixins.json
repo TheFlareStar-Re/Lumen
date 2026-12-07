@@ -7,9 +7,11 @@
   "mixins": [
     "BlockDataLayerStorageMapMixin",
     "ChunkMapAccessor",
+    "DataLayerMixin",
     "DataLayerStorageMapMixin",
     "LayerLightSectionStorageMixin",
     "LevelChunkMixin",
+    "LightEngineAccessor",
     "ServerLevelMixin",
     "ServerChunkCacheMixin",
     "SkyDataLayerStorageMapMixin",

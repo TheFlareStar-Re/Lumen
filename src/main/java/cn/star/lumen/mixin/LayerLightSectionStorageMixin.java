@@ -1,7 +1,10 @@
 package cn.star.lumen.mixin;
 
+import cn.star.lumen.light.storage.DataLayerContentEquals;
 import cn.star.lumen.light.storage.IncrementalSectionStorageSync;
 import cn.star.lumen.light.storage.LumenIncrementalStorageBridge;
+import it.unimi.dsi.fastutil.longs.Long2ByteMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.DataLayer;
@@ -29,6 +32,18 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Shadow
     @Final
     protected LongSet changedSections;
+
+    @Shadow
+    @Final
+    protected Long2ByteMap sectionStates;
+
+    @Shadow
+    @Final
+    protected Long2ObjectMap<DataLayer> queuedSections;
+
+    @Shadow
+    @Final
+    private LongSet toRemove;
 
     @Unique
     private IncrementalSectionStorageSync lumen$incrementalSync;
@@ -80,5 +95,19 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Override
     public DataLayerStorageMap<?> lumen$getVisibleSectionData() {
         return this.visibleSectionData;
+    }
+
+    @Override
+    public boolean lumen$hasActiveSectionData(long sectionPos) {
+        return (this.sectionStates.get(sectionPos) & 32) != 0 && !this.toRemove.contains(sectionPos);
+    }
+
+    @Override
+    public boolean lumen$matchesPublishedSection(long sectionPos, DataLayer incoming) {
+        if (!lumen$hasActiveSectionData(sectionPos) || this.queuedSections.containsKey(sectionPos)) {
+            return false;
+        }
+        DataLayer current = this.updatingSectionData.getLayer(sectionPos);
+        return current != null && DataLayerContentEquals.equalsContent(current, incoming);
     }
 }

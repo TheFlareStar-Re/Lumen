@@ -2,6 +2,7 @@ package cn.star.lumen.light.runtime;
 
 import cn.star.lumen.config.LumenConfig;
 import cn.star.lumen.light.engine.LumenRelighter;
+import cn.star.lumen.light.engine.PublishedSectionLookup;
 import cn.star.lumen.light.region.OwnedRegionCache;
 import cn.star.lumen.light.region.RegionBounds;
 import cn.star.lumen.light.region.RegionOwnerTable;
@@ -375,9 +376,14 @@ public final class LumenRuntimeManager implements AutoCloseable {
         ownedState.retain();
         LumenBenchmarkSupport.count("lumen.runtime.jobs.runtime.submit");
         LumenBenchmarkSupport.count("lumen.runtime.jobs.changeRecords", batch.queuedChangeCount());
+        PublishedSectionLookup publishedLookup = null;
+        if (getter.getLevel() instanceof net.minecraft.world.level.Level level
+                && level.getLightEngine() instanceof LumenLightPublisher publisher) {
+            publishedLookup = publisher.lumen$createRuntimePublishedLookup(bounds);
+        }
         LumenRelighter.PreparedRuntimeRegion prepared;
         try {
-            prepared = relighter.prepareRuntimeRegion(getter, ownedState, coreChunk, batch, sources);
+            prepared = relighter.prepareRuntimeRegion(getter, ownedState, coreChunk, batch, sources, publishedLookup);
         } catch (Throwable throwable) {
             ownedState.invalidate();
             ownedState.release();

@@ -75,7 +75,9 @@ public final class LumenBlockLightEngine {
             int newEmission = RuntimeLightChangeBuffer.newEmission(change);
 
             data.blockLight[index] = (byte) newEmission;
-            data.markDirtyBlockIndex(index);
+            if (oldLight != newEmission) {
+                data.markDirtyBlockIndex(index);
+            }
 
             if (oldLight > 0 && (newEmission < oldEmission || newOpacity > oldOpacity)) {
                 enqueueRemoval(removals, index, oldLight);
