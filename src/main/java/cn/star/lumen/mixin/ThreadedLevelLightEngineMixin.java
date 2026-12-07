@@ -2,11 +2,19 @@ package cn.star.lumen.mixin;
 
 import cn.star.lumen.config.LumenConfig;
 import cn.star.lumen.light.engine.LumenServices;
+import cn.star.lumen.light.engine.PublishedSectionLookup;
+import cn.star.lumen.light.region.RegionBounds;
 import cn.star.lumen.light.runtime.LumenLightPublisher;
 import cn.star.lumen.light.runtime.LumenRelightResult;
 import cn.star.lumen.light.runtime.LumenSectionData;
+import cn.star.lumen.light.runtime.PendingLightNotifications;
+import cn.star.lumen.light.runtime.PendingVanillaLightTracker;
 import cn.star.lumen.light.runtime.PublishCoalesceController;
+import cn.star.lumen.light.storage.IncrementalSectionStorageSync;
+import cn.star.lumen.light.storage.LumenIncrementalStorageBridge;
 import cn.star.lumen.test.LumenBenchmarkSupport;
+import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+import it.unimi.dsi.fastutil.objects.ObjectList;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
@@ -17,25 +25,36 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
 import net.minecraft.util.thread.ProcessorMailbox;
 import net.minecraft.util.thread.ProcessorHandle;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArgs;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
 
 @Mixin(ThreadedLevelLightEngine.class)
 public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine implements LumenLightPublisher {
+    @Shadow
+    @Final
+    private ObjectList<?> lightTasks;
     @Unique
     private LightChunkGetter lumen$chunkSource;
     @Unique
@@ -49,13 +68,15 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
     @Unique
     private final Deque<LumenQueuedLightTask> lumen$pendingLightTasks = new ArrayDeque<>();
     @Unique
-    private final ArrayDeque<LumenQueuedLightTask> lumen$publishBatch = new ArrayDeque<>(1000);
+    private final ArrayList<LumenQueuedLightTask> lumen$publishBatch = new ArrayList<>(1000);
     @Unique
-    private final ArrayDeque<LumenLightNotification> lumen$pendingLightNotifications = new ArrayDeque<>(1000);
-    @Unique
-    private final HashSet<LumenLightNotification> lumen$pendingLightNotificationKeys = new HashSet<>(1000);
+    private final PendingLightNotifications lumen$pendingLightNotifications = new PendingLightNotifications();
     @Unique
     private final PublishCoalesceController lumen$publishCoalescer = new PublishCoalesceController();
+    @Unique
+    private final PendingVanillaLightTracker lumen$pendingVanillaTracker = new PendingVanillaLightTracker();
+    @Unique
+    private final LongArrayFIFOQueue lumen$queuedVanillaTaskChunks = new LongArrayFIFOQueue(64);
     @Unique
     private final ThreadLocal<Long> lumen$checkBlockStartedAt = new ThreadLocal<>();
 
@@ -139,11 +160,76 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
 
     @Inject(method = "close", at = @At("HEAD"))
     private void lumen$onClose(CallbackInfo ci) {
+        this.lumen$pendingVanillaTracker.clear();
         long action;
         synchronized (this.lumen$publishLock) {
             action = this.lumen$publishCoalescer.onClose(this.lumen$pendingLightTasks.size());
         }
         lumen$dispatchCoalesceAction(action, 0L);
+    }
+
+    @ModifyArgs(
+            method = "addTask(IILjava/util/function/IntSupplier;Lnet/minecraft/server/level/ThreadedLevelLightEngine$TaskType;Ljava/lang/Runnable;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter;message(Ljava/lang/Runnable;JLjava/util/function/IntSupplier;)Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter$Message;"
+            )
+    )
+    private void lumen$trackVanillaTask(Args args) {
+        Runnable original = args.get(0);
+        long chunkKey = args.get(1);
+        this.lumen$pendingVanillaTracker.onTaskQueued(chunkKey);
+        args.set(0, (Runnable) () -> {
+            // 同步执行 original 前入队，保证满 1000 触发的 runUpdate 返回时 FIFO 计数一致。
+            int beforeTasks = this.lightTasks.size();
+            this.lumen$queuedVanillaTaskChunks.enqueue(chunkKey);
+            try {
+                original.run();
+            } catch (Throwable throwable) {
+                if (this.lightTasks.size() == beforeTasks && !this.lumen$queuedVanillaTaskChunks.isEmpty()) {
+                    this.lumen$queuedVanillaTaskChunks.dequeueLastLong();
+                    this.lumen$pendingVanillaTracker.onTaskCompleted(chunkKey);
+                }
+                throw throwable;
+            }
+        });
+    }
+
+    @Inject(method = "runUpdate", at = @At("RETURN"))
+    private void lumen$finishTrackedVanillaTasks(CallbackInfo ci) {
+        int completed = this.lumen$queuedVanillaTaskChunks.size() - this.lightTasks.size();
+        if (completed > 0) {
+            this.lumen$pendingVanillaTracker.onTasksCompleted(this.lumen$queuedVanillaTaskChunks, completed);
+        }
+    }
+
+    @Override
+    public PublishedSectionLookup lumen$createRuntimePublishedLookup(RegionBounds bounds) {
+        if (this.lumen$pendingVanillaTracker.hasPendingInBounds(bounds)) {
+            return null;
+        }
+        LumenIncrementalStorageBridge blockBridge = lumen$storageBridge(LightLayer.BLOCK);
+        LumenIncrementalStorageBridge skyBridge = lumen$storageBridge(LightLayer.SKY);
+        IncrementalSectionStorageSync blockSync = blockBridge != null ? blockBridge.lumen$getIncrementalSync() : null;
+        IncrementalSectionStorageSync skySync = skyBridge != null ? skyBridge.lumen$getIncrementalSync() : null;
+        if ((blockSync == null || !blockSync.isIncrementalActive(blockBridge.lumen$getVisibleSectionData()))
+                && (skySync == null || !skySync.isIncrementalActive(skyBridge.lumen$getVisibleSectionData()))) {
+            return null;
+        }
+        long epochAtPrepare = this.lumen$pendingVanillaTracker.writeEpoch();
+        return (layer, sectionPos) -> {
+            if (this.lumen$pendingVanillaTracker.writeEpoch() != epochAtPrepare
+                    && this.lumen$pendingVanillaTracker.hasPendingInBounds(bounds)) {
+                return null;
+            }
+            LumenIncrementalStorageBridge bridge = layer == LightLayer.SKY ? skyBridge : blockBridge;
+            IncrementalSectionStorageSync sync = layer == LightLayer.SKY ? skySync : blockSync;
+            if (bridge == null || sync == null) {
+                return null;
+            }
+            DataLayer visible = sync.getVisibleLayer(bridge.lumen$getVisibleSectionData(), sectionPos);
+            return visible == IncrementalSectionStorageSync.FALLBACK_TO_VANILLA ? null : visible;
+        };
     }
 
     @Override
@@ -183,50 +269,57 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
             }
         }
         long startedAt = LumenBenchmarkSupport.start();
-        if (!result.sections().isEmpty() && !super.lightOnInSection(SectionPos.of(result.chunkPos(), 0))) {
+        List<LumenSectionData> sections = result.sections();
+        boolean canSkipUnchanged = expectedChunk != null && !sections.isEmpty();
+        if (!sections.isEmpty() && !super.lightOnInSection(SectionPos.of(result.chunkPos(), 0))) {
             // 接管 lightChunk 后仍须启用原版光源，否则天空光缓冲段和回退更新会变黑。
             super.setLightEnabled(result.chunkPos(), true);
+            canSkipUnchanged = false;
         }
-        for (LumenSectionData section : result.sections()) {
-            super.queueSectionData(section.layer(), section.sectionPos(), section.dataLayer());
-            super.updateSectionStatus(section.sectionPos(), false);
-            lumen$queueAffectedLightNotifications(section.layer(), section.sectionPos());
+        for (int i = 0, size = sections.size(); i < size; i++) {
+            LumenSectionData section = sections.get(i);
+            SectionPos sectionPos = section.sectionPos();
+            if (canSkipUnchanged && lumen$isUnchangedRuntimeSection(section.layer(), sectionPos.asLong(), section.dataLayer())) {
+                LumenBenchmarkSupport.count("lumen.publish_direct.skippedUnchanged");
+                continue;
+            }
+            super.queueSectionData(section.layer(), sectionPos, section.dataLayer());
+            super.updateSectionStatus(sectionPos, false);
+            this.lumen$pendingLightNotifications.queueAffected(section.layer(), sectionPos);
         }
         LumenBenchmarkSupport.recordSince("lumen.publish_direct", startedAt);
-        LumenBenchmarkSupport.count("lumen.publish_direct.sections", result.sections().size());
+        LumenBenchmarkSupport.count("lumen.publish_direct.sections", sections.size());
+    }
+
+    @Unique
+    private boolean lumen$isUnchangedRuntimeSection(LightLayer layer, long sectionPos, DataLayer incoming) {
+        LumenIncrementalStorageBridge blockBridge = lumen$storageBridge(LightLayer.BLOCK);
+        if (blockBridge != null && !blockBridge.lumen$hasActiveSectionData(sectionPos)) {
+            return false;
+        }
+        LumenIncrementalStorageBridge skyBridge = lumen$storageBridge(LightLayer.SKY);
+        if (skyBridge != null && !skyBridge.lumen$hasActiveSectionData(sectionPos)) {
+            return false;
+        }
+        LumenIncrementalStorageBridge targetBridge = layer == LightLayer.SKY ? skyBridge : blockBridge;
+        return targetBridge != null && targetBridge.lumen$matchesPublishedSection(sectionPos, incoming);
+    }
+
+    @Unique
+    private LumenIncrementalStorageBridge lumen$storageBridge(LightLayer layer) {
+        LayerLightEventListener listener = super.getLayerListener(layer);
+        if (listener instanceof LightEngineAccessor accessor) {
+            LayerLightSectionStorage<?> storage = accessor.lumen$getStorage();
+            if (storage instanceof LumenIncrementalStorageBridge bridge) {
+                return bridge;
+            }
+        }
+        return null;
     }
 
     @Unique
     private void lumen$notifyPublishedLightSections() {
-        ArrayDeque<LumenLightNotification> notifications = this.lumen$pendingLightNotifications;
-        while (!notifications.isEmpty()) {
-            LumenLightNotification notification = notifications.removeFirst();
-            this.lumen$chunkSource.onLightUpdate(notification.layer(), SectionPos.of(notification.sectionPos()));
-        }
-        this.lumen$pendingLightNotificationKeys.clear();
-    }
-
-    @Unique
-    private void lumen$queueAffectedLightNotifications(LightLayer layer, SectionPos sectionPos) {
-        for (int offsetX = -1; offsetX <= 1; offsetX++) {
-            for (int offsetY = -1; offsetY <= 1; offsetY++) {
-                for (int offsetZ = -1; offsetZ <= 1; offsetZ++) {
-                    lumen$queueLightNotification(layer, SectionPos.of(
-                            sectionPos.x() + offsetX,
-                            sectionPos.y() + offsetY,
-                            sectionPos.z() + offsetZ
-                    ));
-                }
-            }
-        }
-    }
-
-    @Unique
-    private void lumen$queueLightNotification(LightLayer layer, SectionPos sectionPos) {
-        LumenLightNotification notification = new LumenLightNotification(layer, sectionPos.asLong());
-        if (this.lumen$pendingLightNotificationKeys.add(notification)) {
-            this.lumen$pendingLightNotifications.addLast(notification);
-        }
+        this.lumen$pendingLightNotifications.drain(this.lumen$chunkSource);
     }
 
     @Unique
@@ -280,10 +373,9 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
     @Unique
     private void lumen$drainQueuedLightTasks() {
         long startedAt = LumenBenchmarkSupport.start();
-        ArrayDeque<LumenQueuedLightTask> batch = this.lumen$publishBatch;
+        ArrayList<LumenQueuedLightTask> batch = this.lumen$publishBatch;
         batch.clear();
         this.lumen$pendingLightNotifications.clear();
-        this.lumen$pendingLightNotificationKeys.clear();
         synchronized (this.lumen$publishLock) {
             int count = Math.min(1000, this.lumen$pendingLightTasks.size());
             for (int index = 0; index < count; index++) {
@@ -291,32 +383,34 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
             }
         }
 
+        int batchSize = batch.size();
         try {
-            for (LumenQueuedLightTask task : batch) {
-                task.runnable().run();
+            for (int i = 0; i < batchSize; i++) {
+                batch.get(i).runnable().run();
             }
-            if (!batch.isEmpty()) {
+            if (batchSize > 0) {
                 super.runLightUpdates();
                 lumen$notifyPublishedLightSections();
             }
-            for (LumenQueuedLightTask task : batch) {
-                if (task.completion() != null) {
-                    task.completion().complete(null);
+            for (int i = 0; i < batchSize; i++) {
+                CompletableFuture<Void> completion = batch.get(i).completion();
+                if (completion != null) {
+                    completion.complete(null);
                 }
             }
             LumenBenchmarkSupport.recordSince("lumen.publish_batch.drain", startedAt);
-            LumenBenchmarkSupport.count("lumen.publish_batch.tasks", batch.size());
+            LumenBenchmarkSupport.count("lumen.publish_batch.tasks", batchSize);
         } catch (Throwable throwable) {
-            for (LumenQueuedLightTask task : batch) {
-                if (task.completion() != null) {
-                    task.completion().completeExceptionally(throwable);
+            for (int i = 0; i < batchSize; i++) {
+                CompletableFuture<Void> completion = batch.get(i).completion();
+                if (completion != null) {
+                    completion.completeExceptionally(throwable);
                 }
             }
             throw throwable;
         } finally {
             batch.clear();
             this.lumen$pendingLightNotifications.clear();
-            this.lumen$pendingLightNotificationKeys.clear();
             long coalesceNanos = LumenConfig.publishCoalesceNanos;
             long action;
             synchronized (this.lumen$publishLock) {
@@ -329,9 +423,5 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
 
     @Unique
     private record LumenQueuedLightTask(Runnable runnable, CompletableFuture<Void> completion) {
-    }
-
-    @Unique
-    private record LumenLightNotification(LightLayer layer, long sectionPos) {
     }
 }

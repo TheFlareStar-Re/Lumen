@@ -45,4 +45,21 @@ class LumenBlockLightEngineTest {
         assertEquals(13, data.blockLight[data.localIndex(9, 8, 8)] & 0xF);
         assertEquals(9, data.blockLight[data.localIndex(13, 8, 8)] & 0xF);
     }
+
+    @Test
+    void unchangedDarkCellBlockChangeDoesNotDirtySection() {
+        RegionBounds bounds = new RegionBounds(0, 0, 1, 0, 16, 16,
+                0, 32, 0, 2, 32, 256, 8192);
+        RegionLightData data = new RegionLightData(bounds);
+        LumenBlockLightEngine engine = new LumenBlockLightEngine();
+        engine.compute(data);
+        data.clearDirty();
+
+        // 暗格换透明方块（opacity 15 -> 0, emission 0 -> 0, oldLight == 0）：不应标脏 section
+        RuntimeLightChangeBuffer changes = new RuntimeLightChangeBuffer(1);
+        changes.addLight(data.localIndex(4, 20, 4), LightMaterial.packLight(15, 0), LightMaterial.packLight(0, 0));
+        engine.applyRuntimeChanges(data, changes);
+
+        org.junit.jupiter.api.Assertions.assertTrue(data.dirtyBlockSections.isEmpty());
+    }
 }
