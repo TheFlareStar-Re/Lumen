@@ -39,10 +39,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyArgs;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -169,18 +168,17 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
         lumen$dispatchCoalesceAction(action, 0L);
     }
 
-    @ModifyArgs(
+    @ModifyArg(
             method = "addTask(IILjava/util/function/IntSupplier;Lnet/minecraft/server/level/ThreadedLevelLightEngine$TaskType;Ljava/lang/Runnable;)V",
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter;message(Ljava/lang/Runnable;JLjava/util/function/IntSupplier;)Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter$Message;"
-            )
+            ),
+            index = 0
     )
-    private void lumen$trackVanillaTask(Args args) {
-        Runnable original = args.get(0);
-        long chunkKey = args.get(1);
+    private Runnable lumen$trackVanillaTask(Runnable original, long chunkKey, IntSupplier queueLevel) {
         this.lumen$pendingVanillaTracker.onTaskQueued(chunkKey);
-        args.set(0, (Runnable) () -> {
+        return () -> {
             // 同步执行 original 前入队，保证满 1000 触发的 runUpdate 返回时 FIFO 计数一致。
             int beforeTasks = this.lightTasks.size();
             this.lumen$queuedVanillaTaskChunks.enqueue(chunkKey);
@@ -193,7 +191,7 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                 }
                 throw throwable;
             }
-        });
+        };
     }
 
     @Inject(method = "runUpdate", at = @At("RETURN"))
