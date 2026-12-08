@@ -7,6 +7,7 @@ import cn.star.lumen.test.LumenClientLoadDiagnostics;
 import cn.star.lumen.test.LumenServerBenchmark;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.TagsUpdatedEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.level.ChunkEvent;
@@ -33,6 +34,11 @@ public final class LumenForge {
         MinecraftForge.EVENT_BUS.addListener(this::onServerStopped);
         MinecraftForge.EVENT_BUS.addListener(this::onChunkUnload);
         MinecraftForge.EVENT_BUS.addListener(this::onLevelUnload);
+        MinecraftForge.EVENT_BUS.addListener(this::onTagsUpdated);
+    }
+
+    private void onTagsUpdated(TagsUpdatedEvent event) {
+        LumenServices.controller().invalidateMaterialCache();
     }
 
     private void onChunkUnload(ChunkEvent.Unload event) {

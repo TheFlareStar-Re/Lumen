@@ -17,7 +17,7 @@ final class LumenForgeConfig {
     private static final ForgeConfigSpec.IntValue MAX_CACHED_REGIONS = BUILDER.defineInRange("maxCachedRegions", 128, 1, 4096);
     private static final ForgeConfigSpec.IntValue CACHE_BUDGET_MB = BUILDER
             .comment("Maximum runtime lighting region cache memory budget in MiB.")
-            .defineInRange("cacheBudgetMB", 32, 1, 4096);
+            .defineInRange("cacheBudgetMB", 48, 1, 4096);
     private static final ForgeConfigSpec.IntValue REGION_IDLE_TIMEOUT_SECONDS = BUILDER
             .comment("Seconds before idle cached lighting regions are evicted (0 disables idle eviction).")
             .defineInRange("regionIdleTimeoutSeconds", 20, 0, 3600);

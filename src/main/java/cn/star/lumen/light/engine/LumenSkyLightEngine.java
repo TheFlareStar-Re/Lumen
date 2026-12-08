@@ -17,12 +17,11 @@ public final class LumenSkyLightEngine {
     private static final int RUNTIME_FULL_SKY_RECOMPUTE_COLUMN_PERCENT = Math.max(0,
             Math.min(Integer.getInteger("lumen.sky.runtimeFullRecomputeColumnPercent", 75), 100));
 
-    private final ThreadLocal<IntBucketQueue> queues = ThreadLocal.withInitial(() -> new IntBucketQueue(16, 4096));
     private final ThreadLocal<RuntimeColumns> runtimeColumns = ThreadLocal.withInitial(RuntimeColumns::new);
     private final ThreadLocal<int[]> columnStopY = ThreadLocal.withInitial(() -> new int[0]);
 
     public void compute(RegionLightData data) {
-        IntBucketQueue queue = queues.get();
+        IntBucketQueue queue = LumenEngineScratch.get().lightQueue;
         queue.clear();
         RegionBounds bounds = data.bounds;
         boolean metrics = LumenBenchmarkSupport.enabled();
@@ -238,7 +237,7 @@ public final class LumenSkyLightEngine {
                     data.dirtySkySections.cardinality() - dirtyBefore);
         }
 
-        IntBucketQueue queue = queues.get();
+        IntBucketQueue queue = LumenEngineScratch.get().lightQueue;
         queue.clear();
         if (useRepairMask) {
             seedRepairColumns(data, queue, columns, minY, maxY);
@@ -441,7 +440,7 @@ public final class LumenSkyLightEngine {
     private void seedRepairCell(RegionLightData data, IntBucketQueue queue, int index) {
         int current = data.skyLight[index] & 0xF;
         if (current > 1) {
-            queue.enqueue(current, index);
+            queue.enqueueUnchecked(current, index);
         }
     }
 
@@ -575,7 +574,7 @@ public final class LumenSkyLightEngine {
                             || (y < eastStop && canImproveZeroSky(current, opacity[index + offsetPosX] & 0xF))
                             || (y < northStop && canImproveZeroSky(current, opacity[index + offsetNegZ] & 0xF))
                             || (y < southStop && canImproveZeroSky(current, opacity[index + offsetPosZ] & 0xF))) {
-                        queue.enqueue(current, index);
+                        queue.enqueueUnchecked(current, index);
                         seeds++;
                         if (y == colStop) {
                             queuedStopY = true;
@@ -587,7 +586,7 @@ public final class LumenSkyLightEngine {
                     int stopIndex = col + colStop * area;
                     int current = skyLight[stopIndex] & 0xF;
                     if (current > 1 && canImproveZeroSky(current, opacity[stopIndex + offsetNegY] & 0xF)) {
-                        queue.enqueue(current, stopIndex);
+                        queue.enqueueUnchecked(current, stopIndex);
                         seeds++;
                     }
                 }
@@ -604,14 +603,23 @@ public final class LumenSkyLightEngine {
         RegionBounds bounds = data.bounds;
         int width = bounds.widthBlocks();
         int depth = bounds.depthBlocks();
+        int height = bounds.heightBlocks();
         int area = bounds.area();
+        byte[] skyLight = data.skyLight;
+        byte[] opacity = data.opacity;
+        int offsetPosX = data.offsetPosX;
+        int offsetNegX = data.offsetNegX;
+        int offsetPosZ = data.offsetPosZ;
+        int offsetNegZ = data.offsetNegZ;
+        int offsetPosY = data.offsetPosY;
+        int offsetNegY = data.offsetNegY;
         int dequeues = 0;
         int index;
         while ((index = queue.poll()) >= 0) {
             if (metrics) {
                 dequeues++;
             }
-            int current = data.skyLight[index] & 0xF;
+            int current = skyLight[index] & 0xF;
             if (current <= 1) {
                 continue;
             }
@@ -622,25 +630,37 @@ public final class LumenSkyLightEngine {
             int x = rem - z * width;
 
             if (x + 1 < width) {
-                spreadTo(data, queue, current, x + 1, y, z, index + data.offsetPosX);
+                spreadTo(data, skyLight, opacity, queue, current, x + 1, y, z, index + offsetPosX);
             }
             if (x > 0) {
-                spreadTo(data, queue, current, x - 1, y, z, index + data.offsetNegX);
+                spreadTo(data, skyLight, opacity, queue, current, x - 1, y, z, index + offsetNegX);
             }
             if (z + 1 < depth) {
-                spreadTo(data, queue, current, x, y, z + 1, index + data.offsetPosZ);
+                spreadTo(data, skyLight, opacity, queue, current, x, y, z + 1, index + offsetPosZ);
             }
             if (z > 0) {
-                spreadTo(data, queue, current, x, y, z - 1, index + data.offsetNegZ);
+                spreadTo(data, skyLight, opacity, queue, current, x, y, z - 1, index + offsetNegZ);
             }
-            if (y + 1 < bounds.heightBlocks()) {
-                spreadTo(data, queue, current, x, y + 1, z, index + data.offsetPosY);
+            if (y + 1 < height) {
+                spreadTo(data, skyLight, opacity, queue, current, x, y + 1, z, index + offsetPosY);
             }
             if (y > 0) {
-                spreadTo(data, queue, current, x, y - 1, z, index + data.offsetNegY);
+                spreadTo(data, skyLight, opacity, queue, current, x, y - 1, z, index + offsetNegY);
             }
         }
         return dequeues;
+    }
+
+    private void spreadTo(RegionLightData data, byte[] skyLight, byte[] opacity, IntBucketQueue queue,
+                          int current, int nextX, int nextY, int nextZ, int nextIndex) {
+        int candidate = propagatedCandidate(current, opacity[nextIndex] & 0xF);
+        if (candidate > (skyLight[nextIndex] & 0xF)) {
+            skyLight[nextIndex] = (byte) candidate;
+            data.markDirtySkyLocal(nextX, nextY, nextZ);
+            if (candidate > 1) {
+                queue.enqueueUnchecked(candidate, nextIndex);
+            }
+        }
     }
 
     private void spreadTo(RegionLightData data, IntBucketQueue queue, int current, int nextX, int nextY, int nextZ, int nextIndex) {
@@ -649,7 +669,7 @@ public final class LumenSkyLightEngine {
             data.skyLight[nextIndex] = (byte) candidate;
             data.markDirtySkyLocal(nextX, nextY, nextZ);
             if (candidate > 1) {
-                queue.enqueue(candidate, nextIndex);
+                queue.enqueueUnchecked(candidate, nextIndex);
             }
         }
     }

@@ -94,4 +94,88 @@ class RuntimeRegionRoutingTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void deduplicatesCoordinatesPromotesAtThresholdAndHandlesConcurrentEnqueueAllAndFullRelight() throws Exception {
+        RuntimeUpdateQueue dedupQueue = new RuntimeUpdateQueue(1000, 4);
+        assertTrue(dedupQueue.enqueue(10L, 1, 2, 3, null, null));
+        assertTrue(dedupQueue.enqueue(10L, 1, 2, 3, null, null));
+        assertTrue(dedupQueue.enqueue(10L, 4, 5, 6, null, null));
+        Map<Long, RuntimeRegionBatch> out = new HashMap<>();
+        assertEquals(3, dedupQueue.drainTo(out));
+        RuntimeRegionBatch dedupBatch = out.get(10L);
+        assertNotNull(dedupBatch);
+        assertFalse(dedupBatch.fullRelight());
+        assertEquals(2, dedupBatch.queuedChangeCount());
+        assertEquals(3L, dedupBatch.originalChangeCount());
+
+        // 达到 fullRelightChangeThreshold=4 时升级为 fullRelight。
+        assertTrue(dedupQueue.enqueueAll(20L, java.util.List.of(
+                new BlockChangeRecord(0, 0, 0, null, null),
+                new BlockChangeRecord(1, 0, 0, null, null),
+                new BlockChangeRecord(2, 0, 0, null, null),
+                new BlockChangeRecord(3, 0, 0, null, null)
+        )) == 4);
+        assertTrue(dedupQueue.hasFullRelight(20L));
+        out.clear();
+        assertEquals(4, dedupQueue.drainTo(out));
+        assertTrue(out.get(20L).fullRelight());
+        assertTrue(dedupQueue.isEmpty());
+
+        // 多线程并发 enqueue / enqueueAll / enqueueFullRelight / drainTo 验证计数清零且不丢失。
+        RuntimeUpdateQueue concurrent = new RuntimeUpdateQueue(200_000, 100_000);
+        int threads = 4;
+        int perThread = 5_000;
+        CountDownLatch start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(threads);
+        try {
+            var futures = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+            for (int t = 0; t < threads; t++) {
+                int tid = t;
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    int accepted = 0;
+                    for (int i = 0; i < perThread; i++) {
+                        long region = (tid & 1) == 0 ? 100L : 200L;
+                        if (i % 100 == 0) {
+                            accepted += concurrent.enqueueAll(region, java.util.List.of(
+                                    new BlockChangeRecord(tid, i, 0, null, null),
+                                    new BlockChangeRecord(tid, i, 1, null, null)
+                            ));
+                        } else {
+                            if (concurrent.enqueue(region, tid, i, 2, null, null)) {
+                                accepted++;
+                            }
+                        }
+                    }
+                    return accepted;
+                }));
+            }
+            start.countDown();
+            int drained = 0;
+            Map<Long, RuntimeRegionBatch> batches = new HashMap<>();
+            boolean done = false;
+            while (!done) {
+                done = futures.stream().allMatch(java.util.concurrent.Future::isDone);
+                batches.clear();
+                concurrent.drainTo(batches);
+                for (RuntimeRegionBatch batch : batches.values()) {
+                    drained += batch.queuedChangeCount();
+                }
+            }
+            int totalAccepted = 0;
+            for (var future : futures) {
+                totalAccepted += future.get();
+            }
+            batches.clear();
+            concurrent.drainTo(batches);
+            for (RuntimeRegionBatch batch : batches.values()) {
+                drained += batch.queuedChangeCount();
+            }
+            assertEquals(totalAccepted, drained);
+            assertTrue(concurrent.isEmpty());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

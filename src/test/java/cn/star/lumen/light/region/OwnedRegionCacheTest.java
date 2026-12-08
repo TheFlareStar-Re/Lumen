@@ -47,7 +47,7 @@ class OwnedRegionCacheTest {
     @Test
     void enforcesByteBudgetAndKeepsCacheHits() {
         OwnedRegionCache cache = new OwnedRegionCache();
-        long bytes = 6L * bounds(0).volume();
+        long bytes = 5L * bounds(0).volume();
         RuntimeRegionState first = cache.getOrCreate(bounds(0), 128, 2 * bytes);
         assertSame(first, cache.getOrCreate(bounds(0), 128, 2 * bytes));
         cache.getOrCreate(bounds(1), 128, 2 * bytes);
@@ -85,7 +85,7 @@ class OwnedRegionCacheTest {
         RegionLightData old = original.data();
         Arrays.fill(old.opacity, (byte) 15);
         Arrays.fill(old.emission, (byte) 14);
-        Arrays.fill(old.materials, (short) 123);
+        Arrays.fill(old.materialFlags, (byte) 123);
         Arrays.fill(old.blockLight, (byte) 13);
         Arrays.fill(old.skyLight, (byte) 12);
         old.markCoreBlockSectionsDirty();
@@ -97,7 +97,7 @@ class OwnedRegionCacheTest {
         assertNotSame(old, data);
         assertSame(old.opacity, data.opacity);
         assertSame(old.emission, data.emission);
-        assertSame(old.materials, data.materials);
+        assertSame(old.materialFlags, data.materialFlags);
         assertSame(old.blockLight, data.blockLight);
         assertSame(old.skyLight, data.skyLight);
         assertEquals(bounds(-7), data.bounds);
@@ -108,11 +108,6 @@ class OwnedRegionCacheTest {
         assertFalse(replacement.inUse());
         assertEquals(0, replacement.epoch());
         assertFalse(original.complete(epoch, source, Map.of(0L, source)));
-        assertArrayEquals(new byte[data.bounds.volume()], data.opacity);
-        assertArrayEquals(new byte[data.bounds.volume()], data.emission);
-        assertArrayEquals(new short[data.bounds.volume()], data.materials);
-        assertArrayEquals(new byte[data.bounds.volume()], data.blockLight);
-        assertArrayEquals(new byte[data.bounds.volume()], data.skyLight);
         assertTrue(data.dirtyBlockSections.isEmpty());
         assertTrue(data.dirtySkySections.isEmpty());
         assertNotSame(old.dirtyBlockSections, data.dirtyBlockSections);
@@ -123,10 +118,10 @@ class OwnedRegionCacheTest {
     void repeatedChurnKeepsOnlyBudgetedArraySets() {
         OwnedRegionCache cache = new OwnedRegionCache();
         Set<Object> arrays = Collections.newSetFromMap(new IdentityHashMap<>());
-        long bytes = 6L * bounds(0).volume();
+        long bytes = 5L * bounds(0).volume();
         for (int x = 0; x < 1000; x++) {
             RegionLightData data = cache.getOrCreate(bounds(x), 128, 3 * bytes).data();
-            Collections.addAll(arrays, data.opacity, data.emission, data.materials, data.blockLight, data.skyLight);
+            Collections.addAll(arrays, data.opacity, data.emission, data.materialFlags, data.blockLight, data.skyLight);
             assertTrue(cache.arrayBytes() <= 3 * bytes);
         }
         assertEquals(15, arrays.size());
@@ -145,9 +140,9 @@ class OwnedRegionCacheTest {
                 -16, 0, -1, 1, 16, 256, 4096);
         RuntimeRegionState replacement = cache.getOrCreate(shiftedHeight, 1, Long.MAX_VALUE);
         assertNotSame(original.data().opacity, replacement.data().opacity);
-        assertNotSame(original.data().materials, replacement.data().materials);
+        assertNotSame(original.data().materialFlags, replacement.data().materialFlags);
         assertNotSame(original.data().blockLight, replacement.data().blockLight);
-        assertEquals(6L * shiftedHeight.volume(), cache.arrayBytes());
+        assertEquals(5L * shiftedHeight.volume(), cache.arrayBytes());
     }
 
     @Test
@@ -163,12 +158,16 @@ class OwnedRegionCacheTest {
         RegionLightData reused = cache.getOrCreate(bounds(5), 1, Long.MAX_VALUE).data();
         RegionLightData fresh = new RegionLightData(bounds(5));
         for (RegionLightData data : new RegionLightData[]{reused, fresh}) {
+            data.beginFullPopulate();
+            Arrays.fill(data.opacity, (byte) 0);
+            Arrays.fill(data.emission, (byte) 0);
             for (int z = 0; z < 16; z++) {
                 for (int x = 0; x < 16; x++) {
                     data.opacity[data.localIndex(x, 12, z)] = 15;
                 }
             }
             data.emission[data.localIndex(12, 3, 8)] = 10;
+            data.markEmittingSectionLocal(12, 3, 8);
             block.compute(data);
             sky.compute(data);
         }
@@ -213,7 +212,7 @@ class OwnedRegionCacheTest {
 
         assertEquals(0, cache.evictIdle(accessedAt + ttl, ttl));
         assertEquals(1, cache.size());
-        assertEquals(6L * bounds(0).volume(), cache.arrayBytes());
+        assertEquals(5L * bounds(0).volume(), cache.arrayBytes());
         assertTrue(state.initialized());
 
         state.release();
@@ -235,7 +234,7 @@ class OwnedRegionCacheTest {
         long delta = hot.lastAccessNanos() - cold.lastAccessNanos();
         assertTrue(delta > 0L);
         long ttl = Math.max(1_000_000_000L, delta + 1_000_000_000L);
-        long bytes = 6L * bounds(0).volume();
+        long bytes = 5L * bounds(0).volume();
 
         assertEquals(1, cache.evictIdle(cold.lastAccessNanos() + ttl, ttl));
         assertNull(cache.get(bounds(0).coreRegionKey()));
@@ -250,7 +249,7 @@ class OwnedRegionCacheTest {
     @Test
     void trimToBudgetAfterTighteningEvictsOldestIdleAndReusesArraysOnNextAdmission() {
         OwnedRegionCache cache = new OwnedRegionCache();
-        long bytes = 6L * bounds(0).volume();
+        long bytes = 5L * bounds(0).volume();
         RuntimeRegionState[] states = new RuntimeRegionState[5];
         long previousAccess = Long.MIN_VALUE;
         for (int i = 0; i < states.length; i++) {
@@ -291,8 +290,8 @@ class OwnedRegionCacheTest {
         try {
             System.clearProperty("lumen.runtime.cacheBytes");
             System.clearProperty("lumen.runtime.regionIdleTimeoutSeconds");
-            assertEquals(32, LumenConfig.cacheBudgetMB);
-            assertEquals(32L * 1024 * 1024, LumenConfig.cacheBudgetBytes());
+            assertEquals(48, LumenConfig.cacheBudgetMB);
+            assertEquals(48L * 1024 * 1024, LumenConfig.cacheBudgetBytes());
             assertEquals(20, LumenConfig.regionIdleTimeoutSeconds);
             assertEquals(20_000_000_000L, LumenConfig.regionIdleTimeoutNanos());
 
@@ -325,10 +324,21 @@ class OwnedRegionCacheTest {
 
         RegionLightData borrowed = pool.acquire(bounds(3));
         assertSame(second.blockLight, borrowed.blockLight);
-        assertArrayEquals(new byte[bounds(3).volume()], borrowed.skyLight);
+        assertSame(second.skyLight, borrowed.skyLight);
+        assertTrue(borrowed.dirtyBlockSections.isEmpty());
+        assertTrue(borrowed.dirtySkySections.isEmpty());
         assertEquals(1, pool.size());
 
+        RegionLightData worldgenNoFlags = pool.acquire(bounds(6), false);
+        assertNull(worldgenNoFlags.materialFlags);
+        assertEquals(4L * bounds(6).volume(), worldgenNoFlags.arrayBytes());
+        pool.release(borrowed);
+        pool.release(worldgenNoFlags);
+        assertEquals(2, pool.size());
+
         assertEquals(0, pool.evictIdle(System.nanoTime() + 1_000_000_000L, 0L));
+        assertEquals(1, pool.evictIdle(System.nanoTime() + 60_000_000_000L, 20_000_000_000L, 1));
+        assertEquals(1, pool.size());
         assertEquals(1, pool.evictIdle(System.nanoTime() + 60_000_000_000L, 20_000_000_000L));
         assertEquals(0, pool.size());
 

@@ -290,11 +290,7 @@ public final class LumenRuntimeManager implements AutoCloseable {
                 continue;
             }
             RegionBounds bounds = RegionBounds.around(anchor, getter.getLevel(), regionChunks, haloChunks);
-            Map<Long, LightChunk> sources = captureSourceChunks(getter, bounds);
-            int sourceWidth = regionChunks + haloChunks * 2;
-            if (sources.size() == sourceWidth * sourceWidth
-                    && sources.values().stream().allMatch(chunk -> chunk instanceof net.minecraft.world.level.chunk.ChunkAccess access
-                    && access.isLightCorrect())) {
+            if (hasAllLitSourceChunks(getter, bounds)) {
                 synchronized (pendingBatchesLock) {
                     pendingBatchesByRegion.merge(key, entry.getValue(), LumenRuntimeManager::mergeBatches);
                 }
@@ -344,12 +340,9 @@ public final class LumenRuntimeManager implements AutoCloseable {
         }
 
         RegionBounds bounds = RegionBounds.around(anchor, getter.getLevel(), regionChunks, haloChunks);
-        HashMap<Long, LightChunk> expectedChunks = captureExpectedChunks(getter, bounds);
-        HashMap<Long, LightChunk> sources = captureSourceChunks(getter, bounds);
-        int sourceWidth = regionChunks + haloChunks * 2;
-        if (sources.size() != sourceWidth * sourceWidth
-                || sources.values().stream().anyMatch(chunk -> !(chunk instanceof net.minecraft.world.level.chunk.ChunkAccess access)
-                || !access.isLightCorrect())) {
+        LightChunk[] expectedChunks = captureExpectedChunks(getter, bounds);
+        LightChunk[] sources = captureSourceChunks(getter, bounds);
+        if (sources == null) {
             RuntimeRegionState previous = regionCache.get(regionKey);
             if (previous != null) {
                 previous.invalidate();
@@ -406,7 +399,12 @@ public final class LumenRuntimeManager implements AutoCloseable {
                 LumenBenchmarkSupport.count("lumen.runtime.jobs.results", results.size());
                 for (LumenRelightResult result : results) {
                     LumenBenchmarkSupport.count("lumen.runtime.jobs.sections", result.sections().size());
-                    LightChunk expectedChunk = expectedChunks.get(ChunkPos.asLong(result.chunkPos().x, result.chunkPos().z));
+                    int localX = result.chunkPos().x - bounds.originChunkX();
+                    int localZ = result.chunkPos().z - bounds.originChunkZ();
+                    LightChunk expectedChunk = (localX >= 0 && localX < bounds.regionChunks()
+                            && localZ >= 0 && localZ < bounds.regionChunks())
+                            ? expectedChunks[localX + localZ * bounds.regionChunks()]
+                            : null;
                     if (expectedChunk == null) {
                         LumenBenchmarkSupport.count("lumen.runtime.commit.skippedMissingExpectedChunk");
                         continue;
@@ -423,6 +421,7 @@ public final class LumenRuntimeManager implements AutoCloseable {
                 requeue(regionKey, RuntimeRegionBatch.fullRelight(batch.originalChangeCount()));
                 throw throwable;
             } finally {
+                prepared.releaseSnapshot();
                 LumenBenchmarkSupport.recordSince("lumen.stage.runtime.job.runtime", jobStartedAt);
                 ownedState.release();
                 ownerTable.release(regionKey, ownerId);
@@ -431,6 +430,7 @@ public final class LumenRuntimeManager implements AutoCloseable {
         }));
         if (!submitted) {
             LumenBenchmarkSupport.count("lumen.runtime.requeued.submitClosed");
+            prepared.releaseSnapshot();
             ownedState.release();
             ownerTable.release(regionKey, ownerId);
             scheduledRegions.remove(regionKey);
@@ -463,30 +463,52 @@ public final class LumenRuntimeManager implements AutoCloseable {
         }
     }
 
-    private HashMap<Long, LightChunk> captureSourceChunks(LightChunkGetter getter, RegionBounds bounds) {
-        HashMap<Long, LightChunk> chunks = new HashMap<>();
-        for (int z = bounds.minBlockZ() >> 4; z < bounds.maxBlockZExclusive() >> 4; z++) {
-            for (int x = bounds.minBlockX() >> 4; x < bounds.maxBlockXExclusive() >> 4; x++) {
+    private static boolean hasAllLitSourceChunks(LightChunkGetter getter, RegionBounds bounds) {
+        int minX = bounds.minBlockX() >> 4;
+        int maxX = bounds.maxBlockXExclusive() >> 4;
+        int minZ = bounds.minBlockZ() >> 4;
+        int maxZ = bounds.maxBlockZExclusive() >> 4;
+        for (int z = minZ; z < maxZ; z++) {
+            for (int x = minX; x < maxX; x++) {
                 LightChunk chunk = getter.getChunkForLighting(x, z);
-                if (chunk != null) {
-                    chunks.put(ChunkPos.asLong(x, z), chunk);
+                if (!(chunk instanceof net.minecraft.world.level.chunk.ChunkAccess access) || !access.isLightCorrect()) {
+                    return false;
                 }
+            }
+        }
+        return true;
+    }
+
+    private LightChunk[] captureSourceChunks(LightChunkGetter getter, RegionBounds bounds) {
+        int minX = bounds.minBlockX() >> 4;
+        int maxX = bounds.maxBlockXExclusive() >> 4;
+        int minZ = bounds.minBlockZ() >> 4;
+        int maxZ = bounds.maxBlockZExclusive() >> 4;
+        int width = maxX - minX;
+        int depth = maxZ - minZ;
+        LightChunk[] chunks = new LightChunk[width * depth];
+        int index = 0;
+        for (int z = minZ; z < maxZ; z++) {
+            for (int x = minX; x < maxX; x++) {
+                LightChunk chunk = getter.getChunkForLighting(x, z);
+                if (!(chunk instanceof net.minecraft.world.level.chunk.ChunkAccess access) || !access.isLightCorrect()) {
+                    return null;
+                }
+                chunks[index++] = chunk;
             }
         }
         return chunks;
     }
 
-    private HashMap<Long, LightChunk> captureExpectedChunks(LightChunkGetter getter, RegionBounds bounds) {
+    private LightChunk[] captureExpectedChunks(LightChunkGetter getter, RegionBounds bounds) {
         int regionChunks = bounds.regionChunks();
-        HashMap<Long, LightChunk> expectedChunks = new HashMap<>(regionChunks * regionChunks);
+        LightChunk[] expectedChunks = new LightChunk[regionChunks * regionChunks];
         int maxChunkX = bounds.originChunkX() + regionChunks;
         int maxChunkZ = bounds.originChunkZ() + regionChunks;
+        int index = 0;
         for (int chunkZ = bounds.originChunkZ(); chunkZ < maxChunkZ; chunkZ++) {
             for (int chunkX = bounds.originChunkX(); chunkX < maxChunkX; chunkX++) {
-                LightChunk chunk = getter.getChunkForLighting(chunkX, chunkZ);
-                if (chunk != null) {
-                    expectedChunks.put(ChunkPos.asLong(chunkX, chunkZ), chunk);
-                }
+                expectedChunks[index++] = getter.getChunkForLighting(chunkX, chunkZ);
             }
         }
         return expectedChunks;

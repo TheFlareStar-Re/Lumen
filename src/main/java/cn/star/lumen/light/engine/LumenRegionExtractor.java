@@ -113,12 +113,34 @@ public final class LumenRegionExtractor {
             int sectionMinY = (minSectionY + sectionIndex) << 4;
             int blockYStart = Math.max(data.bounds.minBuildY(), sectionMinY);
             int blockYEnd = Math.min(data.bounds.maxBuildY(), sectionMinY + 16);
-            if ((blockXStart & 15) == 0 && blockXEnd - blockXStart == 16
+            if (section == null) {
+                populateMissingSectionCells(level, data, mutable, blockXStart, blockXEnd, blockYStart, blockYEnd, blockZStart, blockZEnd);
+            } else if ((blockXStart & 15) == 0 && blockXEnd - blockXStart == 16
                     && (blockZStart & 15) == 0 && blockZEnd - blockZStart == 16) {
                 rows.populate(section.getStates(), blockXStart, blockZStart, blockYStart, blockYEnd, data,
                         BlockState::useShapeForLightOcclusion, resolver);
             } else {
                 populateSectionCells(level, data, mutable, section, blockXStart, blockXEnd, blockYStart, blockYEnd, blockZStart, blockZEnd);
+            }
+        }
+    }
+
+    private void populateMissingSectionCells(BlockGetter level, RegionLightData data, BlockPos.MutableBlockPos mutable,
+                                             int blockXStart, int blockXEnd, int blockYStart, int blockYEnd,
+                                             int blockZStart, int blockZEnd) {
+        BlockState air = Blocks.AIR.defaultBlockState();
+        int minBlockX = data.bounds.minBlockX();
+        int minBlockZ = data.bounds.minBlockZ();
+        int minBuildY = data.bounds.minBuildY();
+        int width = data.bounds.widthBlocks();
+        int area = data.bounds.area();
+        for (int worldY = blockYStart; worldY < blockYEnd; worldY++) {
+            int yBase = (worldY - minBuildY) * area;
+            for (int worldZ = blockZStart; worldZ < blockZEnd; worldZ++) {
+                int rowBase = yBase + (worldZ - minBlockZ) * width;
+                for (int worldX = blockXStart; worldX < blockXEnd; worldX++) {
+                    writeMaterial(level, data, mutable, air, worldX, worldY, worldZ, rowBase + (worldX - minBlockX));
+                }
             }
         }
     }
@@ -163,9 +185,14 @@ public final class LumenRegionExtractor {
                                BlockState state, int worldX, int worldY, int worldZ, int index) {
         mutable.set(worldX, worldY, worldZ);
         int material = materialCache.lookupLight(level, state, mutable);
-        data.materials[index] = (short) material;
-        data.opacity[index] = LightMaterial.opacity(material);
-        data.emission[index] = LightMaterial.emission(material);
+        data.setMaterial(index, material);
+        if (LightMaterial.emissionInt(material) > 0) {
+            data.markEmittingSectionLocal(
+                    worldX - data.bounds.minBlockX(),
+                    worldY - data.bounds.minBuildY(),
+                    worldZ - data.bounds.minBlockZ()
+            );
+        }
     }
 
     private static final class ChunkScratch {

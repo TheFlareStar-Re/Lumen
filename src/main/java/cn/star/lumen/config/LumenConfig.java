@@ -15,7 +15,7 @@ public final class LumenConfig {
     public static int haloChunks = 0;
     public static int maxBatchChunks = 64;
     public static int maxCachedRegions = 128;
-    public static int cacheBudgetMB = 32;
+    public static int cacheBudgetMB = 48;
     public static int regionIdleTimeoutSeconds = 20;
     public static boolean enableWorldgen = true;
     public static boolean enableRuntime = true;
@@ -55,7 +55,7 @@ public final class LumenConfig {
                 intValue(properties, "haloChunks", 0, 0, 2),
                 intValue(properties, "maxBatchChunks", 64, 1, 512),
                 intValue(properties, "maxCachedRegions", 128, 1, 4096),
-                intValue(properties, "cacheBudgetMB", 32, 1, 4096),
+                intValue(properties, "cacheBudgetMB", 48, 1, 4096),
                 intValue(properties, "regionIdleTimeoutSeconds", 20, 0, 3600),
                 booleanValue(properties, "enableWorldgen", true),
                 booleanValue(properties, "enableRuntime", true),
@@ -160,7 +160,7 @@ public final class LumenConfig {
         properties.setProperty("haloChunks", "0");
         properties.setProperty("maxBatchChunks", "64");
         properties.setProperty("maxCachedRegions", "128");
-        properties.setProperty("cacheBudgetMB", "32");
+        properties.setProperty("cacheBudgetMB", "48");
         properties.setProperty("regionIdleTimeoutSeconds", "20");
         properties.setProperty("enableWorldgen", "true");
         properties.setProperty("enableRuntime", "true");

@@ -54,7 +54,7 @@ class UnloadedChunkRetentionTest {
         assertNull(cache.get(bounds(-2, 1).coreRegionKey()));
         assertTrue(affected.unloaded());
         assertSame(unaffected, cache.get(bounds(10, 1).coreRegionKey()));
-        assertEquals(6L * bounds(10, 1).volume(), cache.arrayBytes());
+        assertEquals(5L * bounds(10, 1).volume(), cache.arrayBytes());
         cache.onChunkUnloaded(-3, -1);
         assertEquals(1, cache.size());
         // 最大边界是排他的，不能误删相邻但不重叠的区域。

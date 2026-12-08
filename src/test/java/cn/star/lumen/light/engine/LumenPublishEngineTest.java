@@ -67,4 +67,33 @@ class LumenPublishEngineTest {
         assertEquals(1, fallback.size());
         assertEquals(sectionsY * 2, fallback.get(0).sections().size());
     }
+
+    @Test
+    void definitelyZeroBlockSectionsSkipUnchangedZeroAndStillClearRemovedTorches() {
+        RegionBounds bounds = new RegionBounds(0, 0, 1, 0, 16, 16,
+                0, 32, 0, 2, 32, 256, 8192);
+        RegionLightData data = new RegionLightData(bounds);
+        data.beginFullPopulate();
+        new LumenBlockLightEngine().compute(data);
+
+        DataLayer existingZero = new DataLayer();
+        byte[] oldTorchBytes = new byte[2048];
+        oldTorchBytes[0] = 0x0E;
+        DataLayer existingLit = new DataLayer(oldTorchBytes);
+        long sec0 = SectionPos.asLong(0, 0, 0);
+        long sec1 = SectionPos.asLong(0, 1, 0);
+
+        PublishedSectionLookup lookup = (layer, sectionPos) -> {
+            if (layer == LightLayer.SKY) return null;
+            return sectionPos == sec0 ? existingLit : existingZero;
+        };
+
+        List<LumenRelightResult> results = new LumenPublishEngine().publishRegion(data, lookup);
+        assertEquals(1, results.size());
+        assertEquals(1, results.get(0).sections().size());
+        LumenSectionData cleared = results.get(0).sections().get(0);
+        assertEquals(LightLayer.BLOCK, cleared.layer());
+        assertEquals(SectionPos.of(0, 0, 0), cleared.sectionPos());
+        assertTrue(cleared.dataLayer().isEmpty());
+    }
 }

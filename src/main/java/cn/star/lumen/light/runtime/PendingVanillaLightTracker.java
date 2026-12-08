@@ -42,6 +42,15 @@ public final class PendingVanillaLightTracker {
         return this.writeEpoch;
     }
 
+    public boolean hasPendingChunk(long chunkKey) {
+        if (this.totalPending == 0) {
+            return false;
+        }
+        synchronized (this.lock) {
+            return this.totalPending > 0 && this.pendingByChunk.get(chunkKey) > 0;
+        }
+    }
+
     public boolean hasPendingInBounds(RegionBounds bounds) {
         if (this.totalPending == 0) {
             return false;

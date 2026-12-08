@@ -43,6 +43,16 @@ public final class OwnedRegionCache {
         // 一个超大区域允许单独进入，但不会与其他区域叠加突破预算。
         long budget = Math.max(maxBytes, required);
         RegionLightData reusable = null;
+        for (Map.Entry<Long, RuntimeRegionState> entry : cache.entrySet()) {
+            RuntimeRegionState state = entry.getValue();
+            if (state.unloaded() && !state.inUse() && remove(entry.getKey(), state)) {
+                if (reusable == null && sameShape(state.data().bounds, bounds)) {
+                    reusable = state.data();
+                } else if (recyclePool != null) {
+                    recyclePool.release(state.data());
+                }
+            }
+        }
         while (cache.size() >= Math.max(1, maxEntries) || arrayBytes > budget - required) {
             RuntimeRegionState evicted = removeOldestIdleEntry();
             if (evicted == null) {
@@ -56,7 +66,7 @@ public final class OwnedRegionCache {
             }
         }
         if (reusable == null && recyclePool != null) {
-            RegionLightData borrowed = recyclePool.borrowOrNull(bounds);
+            RegionLightData borrowed = recyclePool.borrowOrNull(bounds, true);
             if (borrowed != null) {
                 RuntimeRegionState state = new RuntimeRegionState(borrowed);
                 cache.put(bounds.coreRegionKey(), state);
@@ -67,7 +77,7 @@ public final class OwnedRegionCache {
                 return state;
             }
         }
-        RuntimeRegionState state = new RuntimeRegionState(new RegionLightData(bounds, reusable));
+        RuntimeRegionState state = new RuntimeRegionState(new RegionLightData(bounds, reusable, true));
         cache.put(bounds.coreRegionKey(), state);
         arrayBytes += required;
         if (reusable == null) {
@@ -199,7 +209,7 @@ public final class OwnedRegionCache {
     }
 
     private static long arrayBytes(RegionBounds bounds) {
-        return 6L * bounds.volume();
+        return 5L * bounds.volume();
     }
 
     private boolean sameShape(RegionBounds left, RegionBounds right) {

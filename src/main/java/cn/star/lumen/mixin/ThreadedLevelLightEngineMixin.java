@@ -205,9 +205,6 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
 
     @Override
     public PublishedSectionLookup lumen$createRuntimePublishedLookup(RegionBounds bounds) {
-        if (this.lumen$pendingVanillaTracker.hasPendingInBounds(bounds)) {
-            return null;
-        }
         LumenIncrementalStorageBridge blockBridge = lumen$storageBridge(LightLayer.BLOCK);
         LumenIncrementalStorageBridge skyBridge = lumen$storageBridge(LightLayer.SKY);
         IncrementalSectionStorageSync blockSync = blockBridge != null ? blockBridge.lumen$getIncrementalSync() : null;
@@ -216,10 +213,9 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                 && (skySync == null || !skySync.isIncrementalActive(skyBridge.lumen$getVisibleSectionData()))) {
             return null;
         }
-        long epochAtPrepare = this.lumen$pendingVanillaTracker.writeEpoch();
         return (layer, sectionPos) -> {
-            if (this.lumen$pendingVanillaTracker.writeEpoch() != epochAtPrepare
-                    && this.lumen$pendingVanillaTracker.hasPendingInBounds(bounds)) {
+            long chunkKey = ChunkPos.asLong(SectionPos.x(sectionPos), SectionPos.z(sectionPos));
+            if (this.lumen$pendingVanillaTracker.hasPendingChunk(chunkKey)) {
                 return null;
             }
             LumenIncrementalStorageBridge bridge = layer == LightLayer.SKY ? skyBridge : blockBridge;

@@ -12,6 +12,7 @@ public final class RuntimeRegionState {
     // 缓存只校验来源身份，不能延长已卸载区块的生命周期。
     private volatile WeakReference<Object> sourceIdentity;
     private final Long2ObjectOpenHashMap<WeakReference<Object>> sources = new Long2ObjectOpenHashMap<>(16);
+    private WeakReference<Object>[] sourceArray;
     private long epoch;
     private volatile long lastAccessNanos;
     private final java.util.concurrent.atomic.AtomicInteger references = new java.util.concurrent.atomic.AtomicInteger();
@@ -88,6 +89,48 @@ public final class RuntimeRegionState {
         }
     }
 
+    public synchronized boolean initializedForSources(Object[] sources) {
+        if (!initialized || sources == null || this.sourceArray == null || this.sourceArray.length != sources.length) {
+            return false;
+        }
+        for (int i = 0; i < sources.length; i++) {
+            Object value = sources[i];
+            WeakReference<Object> reference = this.sourceArray[i];
+            if (value == null || reference == null || !reference.refersTo(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    public synchronized void markSources(Object[] sources) {
+        if (sources == null) {
+            this.sourceArray = null;
+            return;
+        }
+        WeakReference<Object>[] existing = this.sourceArray;
+        if (existing != null && existing.length == sources.length) {
+            boolean identical = true;
+            for (int i = 0; i < sources.length; i++) {
+                Object value = sources[i];
+                WeakReference<Object> ref = existing[i];
+                if (value == null || ref == null || !ref.refersTo(value)) {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) {
+                return;
+            }
+        }
+        WeakReference<Object>[] next = new WeakReference[sources.length];
+        for (int i = 0; i < sources.length; i++) {
+            next[i] = new WeakReference<>(sources[i]);
+        }
+        this.sourceArray = next;
+    }
+
     public synchronized long epoch() {
         return epoch;
     }
@@ -101,10 +144,20 @@ public final class RuntimeRegionState {
         return true;
     }
 
+    public synchronized boolean complete(long expectedEpoch, Object identity, Object[] sources) {
+        if (unloaded || epoch != expectedEpoch) {
+            return false;
+        }
+        markInitialized(identity);
+        markSources(sources);
+        return true;
+    }
+
     public synchronized void invalidate() {
         epoch++;
         initialized = false;
         sources.clear();
+        sourceArray = null;
         sourceIdentity = null;
     }
 

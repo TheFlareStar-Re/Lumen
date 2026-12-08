@@ -7,7 +7,10 @@
   "plugin": "cn.star.lumen.mixin.LumenMixinPlugin",
   "mixins": [
     "BlockDataLayerStorageMapMixin",
+    "BlockStateBaseMixin",
     "ChunkMapAccessor",
+    "ChunkSerializerMixin",
+    "ClientboundLightUpdatePacketDataMixin",
     "DataLayerMixin",
     "DataLayerStorageMapMixin",
     "LayerLightSectionStorageMixin",

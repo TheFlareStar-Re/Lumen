@@ -109,4 +109,41 @@ class RuntimeRegionStateTest {
         assertTrue(allocated * 10L < legacyAllocated,
                 "Expected >90% reduction vs legacy, legacy=" + legacyAllocated + ", new=" + allocated);
     }
+
+    @Test
+    void arraySourcesTrackIdentityReloadAndZeroAllocationMatches() {
+        RegionBounds bounds = new RegionBounds(0, 0, 2, 1, 64, 64,
+                0, 16, 0, 1, 16, 256, 4096);
+        RuntimeRegionState state = new RuntimeRegionState(new RegionLightData(bounds));
+        Object[] sources = new Object[16];
+        for (int i = 0; i < sources.length; i++) {
+            sources[i] = new Object();
+        }
+        assertFalse(state.initializedForSources(sources));
+        assertTrue(state.complete(state.epoch(), sources[0], sources));
+        assertTrue(state.initializedForSources(sources));
+
+        Object[] reloaded = sources.clone();
+        reloaded[7] = new Object();
+        assertFalse(state.initializedForSources(reloaded));
+
+        state.invalidate();
+        assertFalse(state.initializedForSources(sources));
+        assertTrue(state.complete(state.epoch(), sources[0], reloaded));
+        assertTrue(state.initializedForSources(reloaded));
+
+        ThreadMXBean bean = assertInstanceOf(ThreadMXBean.class, ManagementFactory.getThreadMXBean());
+        if (bean.isThreadAllocatedMemorySupported()) {
+            bean.setThreadAllocatedMemoryEnabled(true);
+            for (int i = 0; i < 2000; i++) {
+                state.markSources(reloaded);
+            }
+            long tid = Thread.currentThread().getId();
+            long start = bean.getThreadAllocatedBytes(tid);
+            for (int i = 0; i < 500; i++) {
+                state.markSources(reloaded);
+            }
+            assertEquals(0L, bean.getThreadAllocatedBytes(tid) - start);
+        }
+    }
 }
