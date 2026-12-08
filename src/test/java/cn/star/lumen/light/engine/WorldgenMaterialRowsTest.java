@@ -26,8 +26,8 @@ class WorldgenMaterialRowsTest {
         populate(states, data, -13, -4);
         assertEquals(1, lookups.get());
         checkAgainstCells(states, data, -13, -4);
-        assertEquals(0, data.materials[data.index(3, -14, 9)]);
-        assertEquals(0, data.materials[data.index(3, -4, 9)]);
+        assertEquals(0, data.packedMaterial(data.index(3, -14, 9)));
+        assertEquals(0, data.packedMaterial(data.index(3, -4, 9)));
     }
 
     @Test
@@ -68,6 +68,20 @@ class WorldgenMaterialRowsTest {
         checkAgainstCells(states, data, -16, 0);
     }
 
+    @Test
+    void nullMaterialFlagsModeSkipsFlagsWriteAndPopulatesLightProperties() {
+        var states = states(air);
+        states.set(4, 5, 6, lamp);
+        RegionLightData data = new RegionLightData(new RegionBounds(0, 0, 1, 1, 48, 48,
+                -16, 0, -1, 1, 16, 2304, 36864), false);
+        assertNull(data.materialFlags);
+        data.beginFullPopulate();
+        populate(states, data, -16, 0);
+        assertTrue(data.emittingSections.get(data.sectionLinearIndex(0, -1, 0)));
+        int idx = data.index(4, -11, 6);
+        assertEquals(dynamicEmission, data.emission[idx] & 0xF);
+    }
+
     private void populate(PalettedContainer<Object> states, RegionLightData data, int start, int end) {
         rows.populate(states, 0, 0, start, end, data, s -> s == lamp, (s, x, y, z) -> {
             lookups.incrementAndGet();
@@ -81,7 +95,7 @@ class WorldgenMaterialRowsTest {
                 for (int x = 0; x < 16; x++) {
                     int expected = material(states.get(x, y & 15, z), x, y, z);
                     int i = data.index(x, y, z);
-                    assertEquals((short) expected, data.materials[i]);
+                    assertEquals(expected & 0xFFFF, data.packedMaterial(i));
                     assertEquals(LightMaterial.opacity(expected), data.opacity[i]);
                     assertEquals(LightMaterial.emission(expected), data.emission[i]);
                 }

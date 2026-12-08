@@ -13,7 +13,6 @@ import net.minecraft.world.level.chunk.LightChunk;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -25,41 +24,93 @@ public final class RuntimeRegionSnapshot {
     }
 
     public static RuntimeRegionSnapshot capture(BlockGetter level, RegionBounds bounds,
-                                                 Map<Long, LightChunk> sources, LightMaterialCache cache) {
-        List<SectionSnapshot> snapshots = new ArrayList<>();
-        IdentityHashMap<BlockState, Integer> materials = new IdentityHashMap<>();
+                                                LightChunk[] sources, LightMaterialCache cache) {
+        int minChunkX = bounds.minBlockX() >> 4;
+        int maxChunkX = bounds.maxBlockXExclusive() >> 4;
+        int minChunkZ = bounds.minBlockZ() >> 4;
+        int maxChunkZ = bounds.maxBlockZExclusive() >> 4;
+        int chunkWidth = maxChunkX - minChunkX;
+        List<SectionSnapshot> snapshots = new ArrayList<>(sources.length * bounds.sectionCount());
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        for (Map.Entry<Long, LightChunk> source : sources.entrySet()) {
-            ChunkAccess chunk = (ChunkAccess) source.getValue();
-            int x = ChunkPos.getX(source.getKey()) << 4;
-            int z = ChunkPos.getZ(source.getKey()) << 4;
-            for (int i = 0; i < chunk.getSections().length; i++) {
-                int y = (chunk.getMinSection() + i) << 4;
-                if (y >= bounds.maxBuildY() || y + 16 <= bounds.minBuildY()) {
-                    continue;
+        RuntimeSectionSnapshot.BlockStateMaterialResolver resolver =
+                new RuntimeSectionSnapshot.BlockStateMaterialResolver(level, cache, pos);
+        try {
+            for (int cz = minChunkZ; cz < maxChunkZ; cz++) {
+                int z = cz << 4;
+                int rowOffset = (cz - minChunkZ) * chunkWidth;
+                for (int cx = minChunkX; cx < maxChunkX; cx++) {
+                    ChunkAccess chunk = (ChunkAccess) sources[rowOffset + (cx - minChunkX)];
+                    int x = cx << 4;
+                    var chunkSections = chunk.getSections();
+                    int minSection = chunk.getMinSection();
+                    for (int i = 0; i < chunkSections.length; i++) {
+                        int y = (minSection + i) << 4;
+                        if (y >= bounds.maxBuildY() || y + 16 <= bounds.minBuildY()) {
+                            continue;
+                        }
+                        var states = chunkSections[i].getStates();
+                        RuntimeSectionSnapshot<BlockState> snapshot =
+                                RuntimeSectionSnapshot.capture(states, resolver.at(x, y, z));
+                        snapshots.add(new SectionSnapshot(x, y, z, snapshot));
+                    }
                 }
-                var states = chunk.getSections()[i].getStates();
-                pos.set(x, y, z);
-                RuntimeSectionSnapshot<BlockState> snapshot = RuntimeSectionSnapshot.capture(states,
-                        state -> materials.computeIfAbsent(state, key -> key.useShapeForLightOcclusion()
-                                ? -1 : cache.lookupLight(level, key, pos)),
-                        (state, index) -> {
-                            int dx = index & 15;
-                            int dy = index >> 8;
-                            int dz = (index >> 4) & 15;
-                            pos.set(x + dx, y + dy, z + dz);
-                            return cache.lookupLight(level, state, pos);
-                        });
-                snapshots.add(new SectionSnapshot(x, y, z, snapshot));
             }
+            return new RuntimeRegionSnapshot(snapshots);
+        } catch (Throwable throwable) {
+            for (int i = 0, size = snapshots.size(); i < size; i++) {
+                snapshots.get(i).snapshot().release();
+            }
+            throw throwable;
         }
-        return new RuntimeRegionSnapshot(snapshots);
+    }
+
+    public static RuntimeRegionSnapshot capture(BlockGetter level, RegionBounds bounds,
+                                                Map<Long, LightChunk> sources, LightMaterialCache cache) {
+        List<SectionSnapshot> snapshots = new ArrayList<>(sources.size() * bounds.sectionCount());
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        RuntimeSectionSnapshot.BlockStateMaterialResolver resolver =
+                new RuntimeSectionSnapshot.BlockStateMaterialResolver(level, cache, pos);
+        try {
+            for (Map.Entry<Long, LightChunk> source : sources.entrySet()) {
+                ChunkAccess chunk = (ChunkAccess) source.getValue();
+                int x = ChunkPos.getX(source.getKey()) << 4;
+                int z = ChunkPos.getZ(source.getKey()) << 4;
+                var chunkSections = chunk.getSections();
+                int minSection = chunk.getMinSection();
+                for (int i = 0; i < chunkSections.length; i++) {
+                    int y = (minSection + i) << 4;
+                    if (y >= bounds.maxBuildY() || y + 16 <= bounds.minBuildY()) {
+                        continue;
+                    }
+                    var states = chunkSections[i].getStates();
+                    RuntimeSectionSnapshot<BlockState> snapshot =
+                            RuntimeSectionSnapshot.capture(states, resolver.at(x, y, z));
+                    snapshots.add(new SectionSnapshot(x, y, z, snapshot));
+                }
+            }
+            return new RuntimeRegionSnapshot(snapshots);
+        } catch (Throwable throwable) {
+            for (int i = 0, size = snapshots.size(); i < size; i++) {
+                snapshots.get(i).snapshot().release();
+            }
+            throw throwable;
+        }
     }
 
     public void populate(RegionLightData data) {
         data.beginFullPopulate();
-        for (SectionSnapshot section : sections) {
-            populateSection(data, section);
+        try {
+            for (SectionSnapshot section : sections) {
+                populateSection(data, section);
+            }
+        } finally {
+            release();
+        }
+    }
+
+    public void release() {
+        for (int i = 0, size = sections.size(); i < size; i++) {
+            sections.get(i).snapshot().release();
         }
     }
 
@@ -68,9 +119,11 @@ public final class RuntimeRegionSnapshot {
     }
 
     static void fillRow(RegionLightData data, int row, int material) {
-        Arrays.fill(data.materials, row, row + 16, (short) material);
         Arrays.fill(data.opacity, row, row + 16, LightMaterial.opacity(material));
         Arrays.fill(data.emission, row, row + 16, LightMaterial.emission(material));
+        if (data.materialFlags != null) {
+            Arrays.fill(data.materialFlags, row, row + 16, LightMaterial.flags(material));
+        }
     }
 
     private record SectionSnapshot(int x, int y, int z, RuntimeSectionSnapshot<BlockState> snapshot) {

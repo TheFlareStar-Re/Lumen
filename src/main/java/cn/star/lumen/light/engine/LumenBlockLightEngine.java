@@ -6,40 +6,98 @@ import cn.star.lumen.light.runtime.RuntimeLightChangeBuffer;
 import cn.star.lumen.light.util.IntBucketQueue;
 import cn.star.lumen.light.util.IntRingQueue;
 
+import java.util.Arrays;
+import java.util.BitSet;
+
 public final class LumenBlockLightEngine {
     private static final int REMOVAL_LEVEL_BITS = 4;
     private static final int REMOVAL_LEVEL_MASK = (1 << REMOVAL_LEVEL_BITS) - 1;
 
-    private final ThreadLocal<Queues> queues = ThreadLocal.withInitial(Queues::new);
-
     public void compute(RegionLightData data) {
-        Queues queues = this.queues.get();
-        IntBucketQueue queue = queues.lightQueue;
+        LumenEngineScratch scratch = LumenEngineScratch.get();
+        IntBucketQueue queue = scratch.lightQueue;
         queue.clear();
+        data.clearDefinitelyZeroBlockSections();
+
         RegionBounds bounds = data.bounds;
         byte[] emissionArray = data.emission;
         byte[] blockLight = data.blockLight;
-        int volume = bounds.volume();
+        byte[] opacityArray = data.opacity;
         int area = bounds.area();
         int width = bounds.widthBlocks();
         int depth = bounds.depthBlocks();
         int height = bounds.heightBlocks();
+        int sectionWidth = data.sectionWidth;
+        int sectionsPerPlane = data.sectionsPerPlane;
+        BitSet litSections = scratch.litSections;
+        litSections.clear();
 
-        for (int index = 0; index < volume; index++) {
-            int emission = emissionArray[index] & 0xF;
-            blockLight[index] = (byte) emission;
-            if (emission <= 0) {
-                continue;
+        if (data.isEmissionTrackingActive()) {
+            Arrays.fill(blockLight, (byte) 0);
+            if (!data.hasAnyEmission()) {
+                data.markAllCoreBlockSectionsDefinitelyZero();
+                data.markCoreBlockSectionsDirty();
+                return;
             }
-            if (emission > 1) {
-                queue.enqueue(emission, index);
+            BitSet emitting = data.emittingSections;
+            for (int linear = emitting.nextSetBit(0); linear >= 0; linear = emitting.nextSetBit(linear + 1)) {
+                int sectionY = linear / sectionsPerPlane;
+                int rem = linear - sectionY * sectionsPerPlane;
+                int localChunkZ = rem / sectionWidth;
+                int localChunkX = rem - localChunkZ * sectionWidth;
+                int minLocalY = sectionY << 4;
+                int maxLocalY = Math.min(height, minLocalY + 16);
+                int baseX = localChunkX << 4;
+                int baseZ = localChunkZ << 4;
+                for (int ly = minLocalY; ly < maxLocalY; ly++) {
+                    int yBase = ly * area;
+                    for (int dz = 0; dz < 16; dz++) {
+                        int row = yBase + (baseZ + dz) * width + baseX;
+                        for (int dx = 0; dx < 16; dx++) {
+                            int index = row + dx;
+                            int emission = emissionArray[index] & 0xF;
+                            if (emission > 0) {
+                                blockLight[index] = (byte) emission;
+                                litSections.set(linear);
+                                if (emission > 1) {
+                                    queue.enqueueUnchecked(emission, index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int ly = 0; ly < height; ly++) {
+                int yBase = ly * area;
+                int syBase = (ly >> 4) * sectionsPerPlane;
+                for (int lz = 0; lz < depth; lz++) {
+                    int row = yBase + lz * width;
+                    int szBase = syBase + (lz >> 4) * sectionWidth;
+                    for (int lx = 0; lx < width; lx++) {
+                        int index = row + lx;
+                        int emission = emissionArray[index] & 0xF;
+                        blockLight[index] = (byte) emission;
+                        if (emission > 0) {
+                            litSections.set(szBase + (lx >> 4));
+                            if (emission > 1) {
+                                queue.enqueueUnchecked(emission, index);
+                            }
+                        }
+                    }
+                }
             }
         }
-        data.markCoreBlockSectionsDirty();
 
+        int offsetPosX = data.offsetPosX;
+        int offsetNegX = data.offsetNegX;
+        int offsetPosZ = data.offsetPosZ;
+        int offsetNegZ = data.offsetNegZ;
+        int offsetPosY = data.offsetPosY;
+        int offsetNegY = data.offsetNegY;
         int index;
         while ((index = queue.poll()) >= 0) {
-            int current = data.blockLight[index] & 0xF;
+            int current = blockLight[index] & 0xF;
             if (current <= 1) {
                 continue;
             }
@@ -49,21 +107,37 @@ public final class LumenBlockLightEngine {
             int z = rem / width;
             int x = rem - z * width;
 
-            if (x + 1 < width) spreadTo(data, queue, current, x + 1, y, z, index + data.offsetPosX);
-            if (x > 0) spreadTo(data, queue, current, x - 1, y, z, index + data.offsetNegX);
-            if (z + 1 < depth) spreadTo(data, queue, current, x, y, z + 1, index + data.offsetPosZ);
-            if (z > 0) spreadTo(data, queue, current, x, y, z - 1, index + data.offsetNegZ);
-            if (y + 1 < height) spreadTo(data, queue, current, x, y + 1, z, index + data.offsetPosY);
-            if (y > 0) spreadTo(data, queue, current, x, y - 1, z, index + data.offsetNegY);
+            if (x + 1 < width) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x + 1, y, z, index + offsetPosX);
+            if (x > 0) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x - 1, y, z, index + offsetNegX);
+            if (z + 1 < depth) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x, y, z + 1, index + offsetPosZ);
+            if (z > 0) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x, y, z - 1, index + offsetNegZ);
+            if (y + 1 < height) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x, y + 1, z, index + offsetPosY);
+            if (y > 0) spreadComputeTo(blockLight, opacityArray, queue, litSections, sectionWidth, sectionsPerPlane, current, x, y - 1, z, index + offsetNegY);
         }
+
+        int regionChunks = bounds.regionChunks();
+        for (int sy = 0; sy < bounds.sectionCount(); sy++) {
+            int sectionBase = sy * sectionsPerPlane;
+            for (int cz = data.coreLocalChunkStart; cz < data.coreLocalChunkEnd; cz++) {
+                int rowStart = sectionBase + cz * sectionWidth + data.coreLocalChunkStart;
+                for (int cx = 0; cx < regionChunks; cx++) {
+                    int linear = rowStart + cx;
+                    if (!litSections.get(linear)) {
+                        data.markDefinitelyZeroBlockSection(linear);
+                    }
+                }
+            }
+        }
+        data.markCoreBlockSectionsDirty();
     }
 
     public void applyRuntimeChanges(RegionLightData data, RuntimeLightChangeBuffer changes) {
-        Queues queues = this.queues.get();
+        LumenEngineScratch queues = LumenEngineScratch.get();
         IntBucketQueue queue = queues.lightQueue;
         IntRingQueue removals = queues.removals;
         queue.clear();
         removals.clear();
+        data.clearDefinitelyZeroBlockSections();
 
         for (int i = 0; i < changes.size(); i++) {
             long change = changes.get(i);
@@ -84,7 +158,7 @@ public final class LumenBlockLightEngine {
             }
 
             if (newEmission > 1) {
-                queue.enqueue(newEmission, index);
+                queue.enqueueUnchecked(newEmission, index);
             }
 
             enqueueNeighborAdds(data, queue, index);
@@ -104,8 +178,9 @@ public final class LumenBlockLightEngine {
     }
 
     public void applyRuntimeChangesFastEligible(RegionLightData data, RuntimeLightChangeBuffer changes) {
-        IntBucketQueue queue = queues.get().lightQueue;
+        IntBucketQueue queue = LumenEngineScratch.get().lightQueue;
         queue.clear();
+        data.clearDefinitelyZeroBlockSections();
         for (int i = 0; i < changes.size(); i++) {
             long change = changes.get(i);
             int index = RuntimeLightChangeBuffer.localIndex(change);
@@ -117,7 +192,7 @@ public final class LumenBlockLightEngine {
             data.blockLight[index] = (byte) emission;
             data.markDirtyBlockIndex(index);
             if (emission > 1) {
-                queue.enqueue(emission, index);
+                queue.enqueueUnchecked(emission, index);
             }
         }
 
@@ -199,7 +274,7 @@ public final class LumenBlockLightEngine {
             if (emission > 0) {
                 data.blockLight[index] = (byte) emission;
                 if (emission > 1) {
-                    queue.enqueue(emission, index);
+                    queue.enqueueUnchecked(emission, index);
                 }
             }
         }
@@ -223,7 +298,7 @@ public final class LumenBlockLightEngine {
             enqueueRemoval(removals, nextIndex, neighborLight);
         } else {
             if (neighborLight > 1) {
-                queue.enqueue(neighborLight, nextIndex);
+                queue.enqueueUnchecked(neighborLight, nextIndex);
             }
         }
     }
@@ -274,7 +349,20 @@ public final class LumenBlockLightEngine {
         }
         int light = data.blockLight[nextIndex] & 0xF;
         if (light > 1) {
-            queue.enqueue(light, nextIndex);
+            queue.enqueueUnchecked(light, nextIndex);
+        }
+    }
+
+    private void spreadComputeTo(byte[] blockLight, byte[] opacityArray, IntBucketQueue queue, BitSet litSections,
+                                 int sectionWidth, int sectionsPerPlane,
+                                 int current, int nextX, int nextY, int nextZ, int nextIndex) {
+        int candidate = current - propagationCost(opacityArray[nextIndex] & 0xF);
+        if (candidate > (blockLight[nextIndex] & 0xF)) {
+            blockLight[nextIndex] = (byte) candidate;
+            litSections.set((nextX >> 4) + (nextZ >> 4) * sectionWidth + (nextY >> 4) * sectionsPerPlane);
+            if (candidate > 1) {
+                queue.enqueueUnchecked(candidate, nextIndex);
+            }
         }
     }
 
@@ -284,17 +372,12 @@ public final class LumenBlockLightEngine {
             data.blockLight[nextIndex] = (byte) candidate;
             data.markDirtyBlockLocal(nextX, nextY, nextZ);
             if (candidate > 1) {
-                queue.enqueue(candidate, nextIndex);
+                queue.enqueueUnchecked(candidate, nextIndex);
             }
         }
     }
 
     private static int propagationCost(int opacity) {
         return opacity <= 0 ? 1 : opacity;
-    }
-
-    private static final class Queues {
-        private final IntBucketQueue lightQueue = new IntBucketQueue(16, 4096);
-        private final IntRingQueue removals = new IntRingQueue(4096);
     }
 }

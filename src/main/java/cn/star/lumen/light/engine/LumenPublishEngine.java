@@ -4,6 +4,7 @@ import cn.star.lumen.light.region.RegionBounds;
 import cn.star.lumen.light.region.RegionLightData;
 import cn.star.lumen.light.runtime.LumenRelightResult;
 import cn.star.lumen.light.runtime.LumenSectionData;
+import cn.star.lumen.light.storage.UniformDataLayerBytes;
 import cn.star.lumen.light.util.NibblePacker;
 import cn.star.lumen.test.LumenBenchmarkSupport;
 import net.minecraft.core.SectionPos;
@@ -103,7 +104,20 @@ public final class LumenPublishEngine {
             int worldSectionZ = chunkPos.z << 4;
             int worldSectionY = data.bounds.minSectionY() + sectionY;
             DataLayer packed;
-            if (publishedLookup != null) {
+            if (!sky && data.isBlockSectionDefinitelyZero(linear)) {
+                if (publishedLookup != null) {
+                    long sectionPosLong = SectionPos.asLong(chunkPos.x, worldSectionY, chunkPos.z);
+                    DataLayer existing = publishedLookup.getPublishedLayer(layer, sectionPosLong);
+                    if (existing != null && (existing.isDefinitelyFilledWith(0)
+                            || (!existing.isDefinitelyHomogenous() && UniformDataLayerBytes.isAllZero(existing.getData())))) {
+                        if (metrics) {
+                            LumenBenchmarkSupport.count("lumen.publish.skippedUnchangedBeforePack");
+                        }
+                        continue;
+                    }
+                }
+                packed = new DataLayer();
+            } else if (publishedLookup != null) {
                 long sectionPosLong = SectionPos.asLong(chunkPos.x, worldSectionY, chunkPos.z);
                 DataLayer existing = publishedLookup.getPublishedLayer(layer, sectionPosLong);
                 packed = NibblePacker.packSectionIfChanged(data, source, worldSectionX, worldSectionY, worldSectionZ, existing);

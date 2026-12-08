@@ -42,9 +42,9 @@ public final class LumenEngineController {
     private final cn.star.lumen.light.runtime.JobAdmission worldgenAdmission =
             new cn.star.lumen.light.runtime.JobAdmission(Math.max(1,
                     Integer.getInteger("lumen.worldgen.maxInFlight", worldgenWorkerCount() * 2)));
-    private final ThreadLocal<Integer> worldgenWriteDepth = ThreadLocal.withInitial(() -> 0);
-    private final ThreadLocal<RuntimeBulkScope> runtimeBulkScope = new ThreadLocal<>();
-    private final RegionLightDataPool regionPool = new RegionLightDataPool(Math.min(3, Math.max(1, worldgenWorkerCount())));
+    private static final ThreadLocal<WriteDepthCounter> WORLDGEN_WRITE_DEPTH = ThreadLocal.withInitial(WriteDepthCounter::new);
+    private static final ThreadLocal<RuntimeBulkScope> RUNTIME_BULK_SCOPE = ThreadLocal.withInitial(RuntimeBulkScope::new);
+    private final RegionLightDataPool regionPool = new RegionLightDataPool(worldgenPoolSize());
     private long lastPoolEvictNanos = System.nanoTime();
 
     public boolean enabled() {
@@ -57,7 +57,7 @@ public final class LumenEngineController {
 
     public LumenRelightResult relightChunk(LightChunkGetter getter, ChunkAccess chunk, boolean trustEdges) {
         RegionBounds bounds = RegionBounds.around(chunk.getPos(), chunk.getHeightAccessorForGeneration(), 1, 1);
-        RegionLightData data = regionPool.acquire(bounds);
+        RegionLightData data = regionPool.acquire(bounds, false);
         try {
             long startedAt = LumenBenchmarkSupport.start();
             relighter.populateChunkData(getter, chunk, data);
@@ -76,11 +76,11 @@ public final class LumenEngineController {
         }
         LumenBenchmarkSupport.highWater("lumen.worldgen.inFlightHighWater", worldgenAdmission.pending());
         RegionBounds bounds = RegionBounds.around(chunkPos, chunk.getHeightAccessorForGeneration(), 1, 1);
-        RegionLightData data = regionPool.acquire(bounds);
+        RegionLightData data = regionPool.acquire(bounds, false);
         try {
             long extractStartedAt = LumenBenchmarkSupport.start();
             relighter.populateChunkData(getter, chunk, data);
-            LumenBenchmarkSupport.count("lumen.worldgen.allocatedArrayBytes", 6L * data.bounds.volume());
+            LumenBenchmarkSupport.count("lumen.worldgen.allocatedArrayBytes", data.arrayBytes());
             LumenBenchmarkSupport.recordSince("lumen.stage.worldgen.extract", extractStartedAt);
         } catch (Throwable throwable) {
             regionPool.release(data);
@@ -206,15 +206,19 @@ public final class LumenEngineController {
         }
     }
 
+    public void invalidateMaterialCache() {
+        materialCache.invalidate();
+    }
+
     public boolean enqueueBlockChange(Level level, BlockPos pos, BlockState oldState, BlockState newState) {
-        RuntimeBulkScope bulkScope = runtimeBulkScope.get();
-        if (bulkScope != null && bulkScope.boundsRegistered && enabled() && LumenConfig.enableRuntime) {
+        RuntimeBulkScope bulkScope = RUNTIME_BULK_SCOPE.get();
+        if (bulkScope.depth > 0 && bulkScope.boundsRegistered && enabled() && LumenConfig.enableRuntime) {
             return true;
         }
         if (!shouldHandleBlockChange(level, pos)) {
             return false;
         }
-        if (bulkScope != null) {
+        if (bulkScope.depth > 0) {
             if (!bulkScope.boundsRegistered) {
                 bulkScope.record(level, pos);
                 LumenBenchmarkSupport.count("lumen.runtime.bulk.suppressed_block_change");
@@ -231,17 +235,12 @@ public final class LumenEngineController {
     }
 
     public void beginRuntimeBulkWrite() {
-        RuntimeBulkScope scope = runtimeBulkScope.get();
-        if (scope == null) {
-            runtimeBulkScope.set(new RuntimeBulkScope());
-            return;
-        }
-        scope.depth++;
+        RUNTIME_BULK_SCOPE.get().depth++;
     }
 
     public void recordRuntimeBulkBounds(Level level, int minX, int minZ, int maxXExclusive, int maxZExclusive, long estimatedChanges) {
-        RuntimeBulkScope scope = runtimeBulkScope.get();
-        if (scope == null || level == null || !enabled() || !LumenConfig.enableRuntime) {
+        RuntimeBulkScope scope = RUNTIME_BULK_SCOPE.get();
+        if (scope.depth <= 0 || level == null || !enabled() || !LumenConfig.enableRuntime) {
             return;
         }
         int minChunkX = Math.floorDiv(minX, 16) - RUNTIME_HALO_CHUNKS;
@@ -265,30 +264,33 @@ public final class LumenEngineController {
     }
 
     public boolean endRuntimeBulkWrite() {
-        RuntimeBulkScope scope = runtimeBulkScope.get();
-        if (scope == null) {
+        RuntimeBulkScope scope = RUNTIME_BULK_SCOPE.get();
+        if (scope.depth <= 0) {
             return false;
         }
         if (--scope.depth > 0) {
             return true;
         }
-        runtimeBulkScope.remove();
-        boolean accepted = true;
-        for (Map.Entry<Level, Map<Long, Long>> world : scope.regionChangeCounts.entrySet()) {
-            LumenRuntimeManager manager = runtimeManager(world.getKey());
-            for (Map.Entry<Long, Long> entry : world.getValue().entrySet()) {
-                if (!manager.enqueueFullRelight(entry.getKey(), entry.getValue())) {
-                    accepted = false;
+        try {
+            boolean accepted = true;
+            for (Map.Entry<Level, Map<Long, Long>> world : scope.regionChangeCounts.entrySet()) {
+                LumenRuntimeManager manager = runtimeManager(world.getKey());
+                for (Map.Entry<Long, Long> entry : world.getValue().entrySet()) {
+                    if (!manager.enqueueFullRelight(entry.getKey(), entry.getValue())) {
+                        accepted = false;
+                    }
                 }
             }
+            LumenBenchmarkSupport.count("lumen.runtime.bulk.regions",
+                    scope.regionChangeCounts.values().stream().mapToInt(Map::size).sum());
+            LumenBenchmarkSupport.count("lumen.runtime.bulk.estimated_changes", scope.originalChangeCount);
+            if (scope.boundsRegistered) {
+                LumenBenchmarkSupport.count("lumen.runtime.bulk.suppressed_block_change", scope.originalChangeCount);
+            }
+            return accepted && !scope.regionChangeCounts.isEmpty();
+        } finally {
+            scope.reset();
         }
-        LumenBenchmarkSupport.count("lumen.runtime.bulk.regions",
-                scope.regionChangeCounts.values().stream().mapToInt(Map::size).sum());
-        LumenBenchmarkSupport.count("lumen.runtime.bulk.estimated_changes", scope.originalChangeCount);
-        if (scope.boundsRegistered) {
-            LumenBenchmarkSupport.count("lumen.runtime.bulk.suppressed_block_change", scope.originalChangeCount);
-        }
-        return accepted && !scope.regionChangeCounts.isEmpty();
     }
 
     public void tickRuntime(ThreadedLevelLightEngine lightEngine, LightChunkGetter getter) {
@@ -297,13 +299,13 @@ public final class LumenEngineController {
         }
         runtimeManager((Level) getter.getLevel()).tick(lightEngine, getter, relighter, RUNTIME_REGION_CHUNKS, RUNTIME_HALO_CHUNKS,
                 LumenConfig.enableSky, LumenConfig.enableBlock);
-        if (regionPool.size() > 0) {
+        if (regionPool.size() > 2) {
             long idleTimeoutNanos = LumenConfig.regionIdleTimeoutNanos();
             if (idleTimeoutNanos > 0L) {
                 long now = System.nanoTime();
                 if (now - lastPoolEvictNanos >= 1_000_000_000L) {
                     lastPoolEvictNanos = now;
-                    regionPool.evictIdle(now, idleTimeoutNanos);
+                    regionPool.evictIdle(now, idleTimeoutNanos, 2);
                 }
             }
         }
@@ -311,7 +313,7 @@ public final class LumenEngineController {
 
     public List<LumenRelightResult> relightRegion(LightChunkGetter getter, ChunkPos anchorChunk) {
         RegionBounds bounds = RegionBounds.around(anchorChunk, getter.getLevel(), LumenConfig.regionChunks, LumenConfig.haloChunks);
-        RegionLightData data = regionPool.acquire(bounds);
+        RegionLightData data = regionPool.acquire(bounds, false);
         try {
             return relighter.relightPreparedRegion(getter, data, LumenConfig.enableSky, LumenConfig.enableBlock);
         } finally {
@@ -336,20 +338,18 @@ public final class LumenEngineController {
     }
 
     public void beginWorldgenWrite() {
-        worldgenWriteDepth.set(worldgenWriteDepth.get() + 1);
+        WORLDGEN_WRITE_DEPTH.get().depth++;
     }
 
     public void endWorldgenWrite() {
-        int depth = worldgenWriteDepth.get() - 1;
-        if (depth <= 0) {
-            worldgenWriteDepth.remove();
-        } else {
-            worldgenWriteDepth.set(depth);
+        WriteDepthCounter counter = WORLDGEN_WRITE_DEPTH.get();
+        if (counter.depth > 0) {
+            counter.depth--;
         }
     }
 
     private boolean isWorldgenWriteActive() {
-        return worldgenWriteDepth.get() > 0;
+        return WORLDGEN_WRITE_DEPTH.get().depth > 0;
     }
 
     private boolean isWorldgenWriteSuppressed() {
@@ -364,11 +364,22 @@ public final class LumenEngineController {
         return (maxRegionX - minRegionX + 1) * (maxRegionZ - minRegionZ + 1);
     }
 
+    private static final class WriteDepthCounter {
+        private int depth;
+    }
+
     private static final class RuntimeBulkScope {
         private final Map<Level, Map<Long, Long>> regionChangeCounts = new IdentityHashMap<>();
-        private int depth = 1;
+        private int depth;
         private long originalChangeCount;
         private boolean boundsRegistered;
+
+        private void reset() {
+            depth = 0;
+            originalChangeCount = 0L;
+            boundsRegistered = false;
+            regionChangeCounts.clear();
+        }
 
         private void record(Level level, BlockPos pos) {
             int minChunkX = (pos.getX() >> 4) - RUNTIME_HALO_CHUNKS;
@@ -402,6 +413,11 @@ public final class LumenEngineController {
             return configured;
         }
         return Math.max(1, Math.min(available - 1, 6));
+    }
+
+    private static int worldgenPoolSize() {
+        int defaultPool = Math.min(12, Math.max(4, worldgenWorkerCount() * 2));
+        return Math.max(4, Integer.getInteger("lumen.worldgen.poolSize", defaultPool));
     }
 
     private static final class LumenWorldgenThreadFactory implements ThreadFactory {

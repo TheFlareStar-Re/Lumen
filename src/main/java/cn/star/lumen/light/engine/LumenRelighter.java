@@ -17,6 +17,7 @@ import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
 
 import javax.annotation.Nullable;
+import java.util.Arrays;
 import java.util.List;
 
 public final class LumenRelighter {
@@ -54,11 +55,15 @@ public final class LumenRelighter {
         long startedAt = LumenBenchmarkSupport.start();
         if (enableSky) {
             skyLightEngine.compute(data);
+        } else {
+            Arrays.fill(data.skyLight, (byte) 0);
         }
         LumenBenchmarkSupport.recordSince("lumen.stage.worldgen.sky", startedAt);
         startedAt = LumenBenchmarkSupport.start();
         if (enableBlock) {
             blockLightEngine.compute(data);
+        } else {
+            Arrays.fill(data.blockLight, (byte) 0);
         }
         LumenBenchmarkSupport.recordSince("lumen.stage.worldgen.block", startedAt);
         startedAt = LumenBenchmarkSupport.start();
@@ -87,11 +92,15 @@ public final class LumenRelighter {
         long startedAt = LumenBenchmarkSupport.start();
         if (enableSky) {
             skyLightEngine.compute(data);
+        } else {
+            Arrays.fill(data.skyLight, (byte) 0);
         }
         LumenBenchmarkSupport.recordSince("lumen.stage.region.sky", startedAt);
         startedAt = LumenBenchmarkSupport.start();
         if (enableBlock) {
             blockLightEngine.compute(data);
+        } else {
+            Arrays.fill(data.blockLight, (byte) 0);
         }
         LumenBenchmarkSupport.recordSince("lumen.stage.region.block", startedAt);
         startedAt = LumenBenchmarkSupport.start();
@@ -105,6 +114,25 @@ public final class LumenRelighter {
                                                        LightChunk coreChunk, RuntimeRegionBatch batch,
                                                        java.util.Map<Long, LightChunk> sources) {
         return prepareRuntimeRegion(getter, state, coreChunk, batch, sources, null);
+    }
+
+    public PreparedRuntimeRegion prepareRuntimeRegion(LightChunkGetter getter, RuntimeRegionState state,
+                                                       LightChunk coreChunk, RuntimeRegionBatch batch,
+                                                       LightChunk[] sources,
+                                                       @Nullable PublishedSectionLookup publishedLookup) {
+        RegionLightData data = state.data();
+        boolean full = batch.fullRelight() || !state.initializedForSources(sources);
+        RuntimeLightChangeBuffer changes = new RuntimeLightChangeBuffer(batch.queuedChangeCount());
+        RuntimeRegionSnapshot snapshot = null;
+        LumenBenchmarkSupport.count(full
+                ? (batch.fullRelight() ? "lumen.runtime.full.requested" : "lumen.runtime.full.uninitializedSources")
+                : "lumen.runtime.prepare.incremental");
+        if (full) {
+            snapshot = RuntimeRegionSnapshot.capture(getter.getLevel(), data.bounds, sources, materialCache);
+        } else {
+            materializeChanges(getter, data, batch.changes(), changes);
+        }
+        return new PreparedRuntimeRegion(state, coreChunk, null, sources, changes, full, state.epoch(), snapshot, publishedLookup);
     }
 
     public PreparedRuntimeRegion prepareRuntimeRegion(LightChunkGetter getter, RuntimeRegionState state,
@@ -123,7 +151,7 @@ public final class LumenRelighter {
         } else {
             materializeChanges(getter, data, batch.changes(), changes);
         }
-        return new PreparedRuntimeRegion(state, coreChunk, sources, changes, full, state.epoch(), snapshot, publishedLookup);
+        return new PreparedRuntimeRegion(state, coreChunk, sources, null, changes, full, state.epoch(), snapshot, publishedLookup);
     }
 
     public List<LumenRelightResult> relightPreparedRuntimeRegion(PreparedRuntimeRegion prepared,
@@ -134,11 +162,19 @@ public final class LumenRelighter {
             prepared.snapshot().populate(data);
             if (enableSky) {
                 skyLightEngine.compute(data);
+            } else {
+                Arrays.fill(data.skyLight, (byte) 0);
             }
             if (enableBlock) {
                 blockLightEngine.compute(data);
+            } else {
+                Arrays.fill(data.blockLight, (byte) 0);
             }
-            state.complete(prepared.epoch(), prepared.coreChunk(), prepared.sources());
+            if (prepared.sourceArray() != null) {
+                state.complete(prepared.epoch(), prepared.coreChunk(), prepared.sourceArray());
+            } else {
+                state.complete(prepared.epoch(), prepared.coreChunk(), prepared.sources());
+            }
             List<LumenRelightResult> results = publishEngine.publishRegion(data, prepared.publishedLookup());
             data.clearDirty();
             return results;
@@ -215,23 +251,26 @@ public final class LumenRelighter {
                 continue;
             }
             int index = data.localIndex(localX, localY, localZ);
-            int oldMaterial = data.materials[index] & 0xFFFF;
+            int oldMaterial = data.packedMaterial(index);
             int newMaterial = materialCache.lookupLight(getter.getLevel(), chunk.getBlockState(pos), pos);
             if (LightMaterial.hasSameRuntimeProperties(oldMaterial, newMaterial)) {
                 continue;
             }
-            runtimeChanges.add(data.localIndex(localX, localY, localZ), oldMaterial, newMaterial);
+            runtimeChanges.add(index, oldMaterial, newMaterial);
         }
     }
 
     private void applyMaterialChanges(RegionLightData data, RuntimeLightChangeBuffer changes) {
+        byte[] flagsOut = data.materialFlags;
         for (int i = 0; i < changes.size(); i++) {
             long change = changes.get(i);
             int index = RuntimeLightChangeBuffer.localIndex(change);
-            int newLight = RuntimeLightChangeBuffer.newLight(change);
-            data.materials[index] = (short) RuntimeLightChangeBuffer.newMaterial(change);
-            data.opacity[index] = (byte) (newLight & 0xF);
-            data.emission[index] = (byte) ((newLight >>> 4) & 0xF);
+            int newMat = RuntimeLightChangeBuffer.newMaterial(change);
+            data.opacity[index] = (byte) (newMat & 0xF);
+            data.emission[index] = (byte) ((newMat >>> 4) & 0xF);
+            if (flagsOut != null) {
+                flagsOut[index] = (byte) ((newMat >>> 8) & 0xFF);
+            }
         }
     }
 
@@ -264,7 +303,8 @@ public final class LumenRelighter {
     }
 
     public record PreparedRuntimeRegion(RuntimeRegionState state, LightChunk coreChunk,
-                                        java.util.Map<Long, LightChunk> sources,
+                                        @Nullable java.util.Map<Long, LightChunk> sources,
+                                        @Nullable LightChunk[] sourceArray,
                                         RuntimeLightChangeBuffer changes, boolean full, long epoch,
                                         RuntimeRegionSnapshot snapshot,
                                         @Nullable PublishedSectionLookup publishedLookup) {
@@ -272,7 +312,21 @@ public final class LumenRelighter {
                                      java.util.Map<Long, LightChunk> sources,
                                      RuntimeLightChangeBuffer changes, boolean full, long epoch,
                                      RuntimeRegionSnapshot snapshot) {
-            this(state, coreChunk, sources, changes, full, epoch, snapshot, null);
+            this(state, coreChunk, sources, null, changes, full, epoch, snapshot, null);
+        }
+
+        public PreparedRuntimeRegion(RuntimeRegionState state, LightChunk coreChunk,
+                                     java.util.Map<Long, LightChunk> sources,
+                                     RuntimeLightChangeBuffer changes, boolean full, long epoch,
+                                     RuntimeRegionSnapshot snapshot,
+                                     @Nullable PublishedSectionLookup publishedLookup) {
+            this(state, coreChunk, sources, null, changes, full, epoch, snapshot, publishedLookup);
+        }
+
+        public void releaseSnapshot() {
+            if (snapshot != null) {
+                snapshot.release();
+            }
         }
     }
 

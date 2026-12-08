@@ -5,43 +5,86 @@ import java.util.NoSuchElementException;
 public final class IntBucketQueue {
     private static final int MIN_CAPACITY = 4;
     private static final int MAX_CAPACITY = 1 << 30;
+    private static final int SHRINK_TRIGGER_CAPACITY = 65536;
+    private static final int SHRINK_TARGET_CAPACITY = 4096;
+    private static final int SHRINK_STREAK_LIMIT = 8;
+    private static final int[] EMPTY_BUCKET = new int[0];
 
     private final int[][] buckets;
     private final int[] heads;
     private final int[] tails;
     private final int[] masks;
+    private final int[] shrinkStreaks;
+    private final int baseCapacity;
 
     private int nonEmptyMask;
     private int touchedMask;
+    private int clearCount;
 
     public IntBucketQueue(int levels, int initialCapacity) {
+        this(levels, initialCapacity, 0);
+    }
+
+    public IntBucketQueue(int levels, int initialCapacity, int minActiveLevel) {
         if (levels <= 0 || levels > Integer.SIZE) {
             throw new IllegalArgumentException("levels must be in range 1..32");
         }
-
+        int activeStart = Math.max(0, Math.min(minActiveLevel, levels));
         int capacity = tableSizeFor(initialCapacity);
+        this.baseCapacity = capacity;
         this.buckets = new int[levels][];
         this.heads = new int[levels];
         this.tails = new int[levels];
         this.masks = new int[levels];
+        this.shrinkStreaks = new int[levels];
 
-        for (int i = 0; i < levels; i++) {
+        for (int i = 0; i < activeStart; i++) {
+            buckets[i] = EMPTY_BUCKET;
+            masks[i] = 0;
+        }
+        for (int i = activeStart; i < levels; i++) {
             buckets[i] = new int[capacity];
             masks[i] = capacity - 1;
         }
     }
 
     public void clear() {
-        int mask = touchedMask;
-        while (mask != 0) {
-            int level = Integer.numberOfTrailingZeros(mask);
-            heads[level] = 0;
-            tails[level] = 0;
-            mask &= mask - 1;
+        boolean fullScan = (++clearCount & 15) == 0;
+        if (fullScan) {
+            for (int level = 0; level < buckets.length; level++) {
+                maybeShrinkBucket(level, tails[level]);
+                heads[level] = 0;
+                tails[level] = 0;
+            }
+        } else {
+            int mask = touchedMask;
+            while (mask != 0) {
+                int level = Integer.numberOfTrailingZeros(mask);
+                maybeShrinkBucket(level, tails[level]);
+                heads[level] = 0;
+                tails[level] = 0;
+                mask &= mask - 1;
+            }
         }
 
         nonEmptyMask = 0;
         touchedMask = 0;
+    }
+
+    private void maybeShrinkBucket(int level, int usedTail) {
+        if (buckets[level].length < SHRINK_TRIGGER_CAPACITY) {
+            shrinkStreaks[level] = 0;
+            return;
+        }
+        if (usedTail <= SHRINK_TARGET_CAPACITY) {
+            if (++shrinkStreaks[level] >= SHRINK_STREAK_LIMIT) {
+                buckets[level] = new int[SHRINK_TARGET_CAPACITY];
+                masks[level] = SHRINK_TARGET_CAPACITY - 1;
+                shrinkStreaks[level] = 0;
+            }
+        } else {
+            shrinkStreaks[level] = 0;
+        }
     }
 
     public boolean isEmpty() {
@@ -52,7 +95,10 @@ public final class IntBucketQueue {
         if (level < 0 || level >= buckets.length) {
             return;
         }
+        enqueueUnchecked(level, value);
+    }
 
+    public void enqueueUnchecked(int level, int value) {
         int[] bucket = buckets[level];
         int head = heads[level];
         int tail = tails[level];
@@ -114,6 +160,14 @@ public final class IntBucketQueue {
     private void grow(int level) {
         int[] old = buckets[level];
         int oldLength = old.length;
+        if (oldLength == 0) {
+            int[] next = new int[baseCapacity];
+            buckets[level] = next;
+            masks[level] = next.length - 1;
+            heads[level] = 0;
+            tails[level] = 0;
+            return;
+        }
         if (oldLength == MAX_CAPACITY) {
             throw new IllegalStateException("IntBucketQueue bucket capacity overflow");
         }

@@ -41,7 +41,10 @@ class PendingVanillaLightTrackerTest {
 
         tracker.onTaskQueued(ChunkPos.asLong(0, 0));
         assertTrue(tracker.hasPendingInBounds(target));
+        assertTrue(tracker.hasPendingChunk(ChunkPos.asLong(0, 0)));
+        assertFalse(tracker.hasPendingChunk(ChunkPos.asLong(1, 0)));
         tracker.clear();
         assertFalse(tracker.hasPendingInBounds(target));
+        assertFalse(tracker.hasPendingChunk(ChunkPos.asLong(0, 0)));
     }
 }

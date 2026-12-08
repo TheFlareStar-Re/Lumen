@@ -8,11 +8,14 @@ public final class RegionLightData {
     public final RegionBounds bounds;
     public final byte[] opacity;
     public final byte[] emission;
-    public final short[] materials;
+    public final byte[] materialFlags;
     public final byte[] blockLight;
     public final byte[] skyLight;
     public final BitSet dirtyBlockSections;
     public final BitSet dirtySkySections;
+    public final BitSet emittingSections;
+    public final BitSet definitelyZeroBlockSections;
+    private boolean emissionTrackingActive;
     public final int sectionWidth;
     public final int sectionsPerPlane;
     public final int coreLocalChunkStart;
@@ -25,23 +28,35 @@ public final class RegionLightData {
     public final int offsetNegY;
 
     public RegionLightData(RegionBounds bounds) {
-        this(bounds, null);
+        this(bounds, null, true);
     }
 
-    // 仅接收已淘汰且所有任务引用均已释放的数组；坐标和脏标记重新建立。
+    public RegionLightData(RegionBounds bounds, boolean allocateMaterialFlags) {
+        this(bounds, null, allocateMaterialFlags);
+    }
+
     RegionLightData(RegionBounds bounds, RegionLightData reusable) {
+        this(bounds, reusable, true);
+    }
+
+    // 仅接收已淘汰且所有任务引用均已释放的数组；坐标和脏标记重新建立，不在此处全量清零大数组。
+    RegionLightData(RegionBounds bounds, RegionLightData reusable, boolean allocateMaterialFlags) {
         if (reusable != null && reusable.bounds.volume() != bounds.volume()) {
             throw new IllegalArgumentException("Incompatible region array capacity");
         }
         this.bounds = bounds;
         this.opacity = reusable == null ? new byte[bounds.volume()] : reusable.opacity;
         this.emission = reusable == null ? new byte[bounds.volume()] : reusable.emission;
-        this.materials = reusable == null ? new short[bounds.volume()] : reusable.materials;
+        this.materialFlags = allocateMaterialFlags
+                ? (reusable != null && reusable.materialFlags != null ? reusable.materialFlags : new byte[bounds.volume()])
+                : null;
         this.blockLight = reusable == null ? new byte[bounds.volume()] : reusable.blockLight;
         this.skyLight = reusable == null ? new byte[bounds.volume()] : reusable.skyLight;
         int sectionCapacity = bounds.widthBlocks() / 16 * bounds.depthBlocks() / 16 * bounds.sectionCount();
         this.dirtyBlockSections = new BitSet(sectionCapacity);
         this.dirtySkySections = new BitSet(sectionCapacity);
+        this.emittingSections = new BitSet(sectionCapacity);
+        this.definitelyZeroBlockSections = new BitSet(sectionCapacity);
         this.sectionWidth = bounds.widthBlocks() >> 4;
         this.sectionsPerPlane = sectionWidth * sectionWidth;
         this.coreLocalChunkStart = bounds.haloChunks();
@@ -52,9 +67,6 @@ public final class RegionLightData {
         this.offsetNegZ = -bounds.widthBlocks();
         this.offsetPosY = bounds.area();
         this.offsetNegY = -bounds.area();
-        if (reusable != null) {
-            resetForReuse();
-        }
     }
 
     public int index(int worldX, int worldY, int worldZ) {
@@ -166,6 +178,57 @@ public final class RegionLightData {
         markDirtySkyLocal(localX, localY, localZ);
     }
 
+    public int packedMaterial(int index) {
+        int op = opacity[index] & 0xF;
+        int em = emission[index] & 0xF;
+        int fl = materialFlags != null ? (materialFlags[index] & 0xFF) : 0;
+        return op | (em << 4) | (fl << 8);
+    }
+
+    public void setMaterial(int index, int packedMaterial) {
+        opacity[index] = (byte) (packedMaterial & 0xF);
+        emission[index] = (byte) ((packedMaterial >>> 4) & 0xF);
+        if (materialFlags != null) {
+            materialFlags[index] = (byte) ((packedMaterial >>> 8) & 0xFF);
+        }
+    }
+
+    public long arrayBytes() {
+        return (materialFlags != null ? 5L : 4L) * bounds.volume();
+    }
+
+    public void markEmittingSectionLocal(int localX, int localY, int localZ) {
+        emittingSections.set(sectionLinearIndexLocal(localX, localY, localZ));
+    }
+
+    public void markEmittingSectionLinear(int linear) {
+        emittingSections.set(linear);
+    }
+
+    public boolean isEmissionTrackingActive() {
+        return emissionTrackingActive;
+    }
+
+    public boolean hasAnyEmission() {
+        return !emittingSections.isEmpty();
+    }
+
+    public void markAllCoreBlockSectionsDefinitelyZero() {
+        markCoreSectionsDirty(definitelyZeroBlockSections);
+    }
+
+    public void markDefinitelyZeroBlockSection(int linear) {
+        definitelyZeroBlockSections.set(linear);
+    }
+
+    public void clearDefinitelyZeroBlockSections() {
+        definitelyZeroBlockSections.clear();
+    }
+
+    public boolean isBlockSectionDefinitelyZero(int linear) {
+        return definitelyZeroBlockSections.get(linear);
+    }
+
     public void clearLight() {
         java.util.Arrays.fill(blockLight, (byte) 0);
         java.util.Arrays.fill(skyLight, (byte) 0);
@@ -179,12 +242,20 @@ public final class RegionLightData {
 
     public void beginFullPopulate() {
         clearDirty();
+        emittingSections.clear();
+        definitelyZeroBlockSections.clear();
+        emissionTrackingActive = true;
     }
 
     public void resetForReuse() {
         java.util.Arrays.fill(opacity, (byte) 0);
         java.util.Arrays.fill(emission, (byte) 0);
-        java.util.Arrays.fill(materials, (short) 0);
+        if (materialFlags != null) {
+            java.util.Arrays.fill(materialFlags, (byte) 0);
+        }
+        emittingSections.clear();
+        definitelyZeroBlockSections.clear();
+        emissionTrackingActive = false;
         clearLight();
     }
 }

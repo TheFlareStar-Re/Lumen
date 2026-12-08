@@ -7,6 +7,8 @@ import cn.star.lumen.light.runtime.RuntimeLightChangeBuffer;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LumenBlockLightEngineTest {
     @Test
@@ -61,5 +63,32 @@ class LumenBlockLightEngineTest {
         engine.applyRuntimeChanges(data, changes);
 
         org.junit.jupiter.api.Assertions.assertTrue(data.dirtyBlockSections.isEmpty());
+    }
+
+    @Test
+    void emissionTrackingClearsStaleBlockLightAndMarksZeroSections() {
+        RegionBounds bounds = new RegionBounds(0, 0, 1, 0, 16, 16,
+                0, 32, 0, 2, 32, 256, 8192);
+        RegionLightData data = new RegionLightData(bounds);
+        java.util.Arrays.fill(data.blockLight, (byte) 9);
+
+        data.beginFullPopulate();
+        LumenBlockLightEngine engine = new LumenBlockLightEngine();
+        engine.compute(data);
+
+        assertEquals(0, data.blockLight[data.localIndex(5, 5, 5)] & 0xF);
+        assertTrue(data.isBlockSectionDefinitelyZero(data.sectionLinearIndexLocal(0, 0, 0)));
+        assertTrue(data.isBlockSectionDefinitelyZero(data.sectionLinearIndexLocal(0, 16, 0)));
+
+        data.beginFullPopulate();
+        int torch = data.localIndex(8, 2, 8);
+        data.emission[torch] = 14;
+        data.markEmittingSectionLocal(8, 2, 8);
+        engine.compute(data);
+
+        assertEquals(14, data.blockLight[torch] & 0xF);
+        assertEquals(0, data.blockLight[data.localIndex(8, 20, 8)] & 0xF);
+        org.junit.jupiter.api.Assertions.assertFalse(data.isBlockSectionDefinitelyZero(data.sectionLinearIndexLocal(8, 2, 8)));
+        assertTrue(data.isBlockSectionDefinitelyZero(data.sectionLinearIndexLocal(8, 20, 8)));
     }
 }
