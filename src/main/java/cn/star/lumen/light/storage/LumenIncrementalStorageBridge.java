@@ -11,4 +11,6 @@ public interface LumenIncrementalStorageBridge {
     boolean lumen$hasActiveSectionData(long sectionPos);
 
     boolean lumen$matchesPublishedSection(long sectionPos, DataLayer incoming);
+
+    void lumen$setSuppressInitNotifications(boolean suppress);
 }

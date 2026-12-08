@@ -16,6 +16,20 @@ public final class PendingLightNotifications {
     private final LongOpenHashSet skySet = new LongOpenHashSet(INITIAL_CAPACITY);
     private final LongArrayList skyOrder = new LongArrayList(INITIAL_CAPACITY);
 
+    public void queueSection(LightLayer layer, SectionPos sectionPos) {
+        queueSection(layer, sectionPos.x(), sectionPos.y(), sectionPos.z());
+    }
+
+    public void queueSection(LightLayer layer, int sx, int sy, int sz) {
+        boolean sky = layer == LightLayer.SKY;
+        LongOpenHashSet set = sky ? skySet : blockSet;
+        LongArrayList order = sky ? skyOrder : blockOrder;
+        long packed = SectionPos.asLong(sx, sy, sz);
+        if (set.add(packed)) {
+            order.add(packed);
+        }
+    }
+
     public void queueAffected(LightLayer layer, SectionPos sectionPos) {
         queueAffected(layer, sectionPos.x(), sectionPos.y(), sectionPos.z());
     }

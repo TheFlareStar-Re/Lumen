@@ -8,7 +8,9 @@
   "mixins": [
     "BlockDataLayerStorageMapMixin",
     "BlockStateBaseMixin",
+    "ChunkHolderMixin",
     "ChunkMapAccessor",
+    "ChunkMapMixin",
     "ChunkSerializerMixin",
     "ClientboundLightUpdatePacketDataMixin",
     "DataLayerMixin",
