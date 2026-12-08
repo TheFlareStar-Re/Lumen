@@ -19,6 +19,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ChunkTaskPriorityQueueSorter;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
@@ -26,6 +27,7 @@ import net.minecraft.util.thread.ProcessorMailbox;
 import net.minecraft.util.thread.ProcessorHandle;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
@@ -112,7 +114,7 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
         CompletableFuture<ChunkAccess> future = computed.thenCompose(result -> {
                     LumenBenchmarkSupport.recordSince("lumen.light_chunk.compute", startedAt);
                     long publishStartedAt = LumenBenchmarkSupport.start();
-                    CompletableFuture<Void> published = lumen$publishAsync(result, chunkPos.x, chunkPos.z);
+                    CompletableFuture<Void> published = lumen$publishAsync(result, chunk, chunkPos.x, chunkPos.z);
                     return published.thenApply(ignored -> {
                         LumenBenchmarkSupport.recordSince("lumen.light_chunk.publish_wait", publishStartedAt);
                         chunk.setLightCorrect(true);
@@ -238,7 +240,7 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                 this.lumen$pendingLightTasks.addLast(new LumenQueuedLightTask(
                         () -> {
                             if (valid.getAsBoolean()) {
-                                lumen$publishDirect(result, expectedChunk);
+                                lumen$publishDirect(result, expectedChunk, null);
                             }
                         }, completion));
                 action = this.lumen$publishCoalescer.onTasksQueued(
@@ -250,14 +252,14 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
     }
 
     @Unique
-    private CompletableFuture<Void> lumen$publishAsync(LumenRelightResult result, int chunkX, int chunkZ) {
-        return lumen$addPostTask(chunkX, chunkZ, () -> lumen$publishDirect(result, null));
+    private CompletableFuture<Void> lumen$publishAsync(LumenRelightResult result, ChunkAccess worldgenChunk, int chunkX, int chunkZ) {
+        return lumen$addPostTask(chunkX, chunkZ, () -> lumen$publishDirect(result, null, worldgenChunk));
     }
 
     @Unique
-    private void lumen$publishDirect(LumenRelightResult result, LightChunk expectedChunk) {
+    private void lumen$publishDirect(LumenRelightResult result, LightChunk expectedChunk, ChunkAccess worldgenChunk) {
+        ChunkPos chunkPos = result.chunkPos();
         if (expectedChunk != null) {
-            ChunkPos chunkPos = result.chunkPos();
             if (this.lumen$chunkSource.getChunkForLighting(chunkPos.x, chunkPos.z) != expectedChunk) {
                 LumenBenchmarkSupport.count("lumen.runtime.commit.staleChunk");
                 return;
@@ -265,44 +267,76 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
         }
         long startedAt = LumenBenchmarkSupport.start();
         List<LumenSectionData> sections = result.sections();
-        boolean canSkipUnchanged = expectedChunk != null && !sections.isEmpty();
-        if (!sections.isEmpty() && !super.lightOnInSection(SectionPos.of(result.chunkPos(), 0))) {
+        if (!sections.isEmpty() && !super.lightOnInSection(SectionPos.of(chunkPos, 0))) {
             // 接管 lightChunk 后仍须启用原版光源，否则天空光缓冲段和回退更新会变黑。
-            super.setLightEnabled(result.chunkPos(), true);
-            canSkipUnchanged = false;
+            super.setLightEnabled(chunkPos, true);
         }
+        LayerLightEventListener blockListener = super.getLayerListener(LightLayer.BLOCK);
+        LayerLightEventListener skyListener = super.getLayerListener(LightLayer.SKY);
+        LumenIncrementalStorageBridge blockBridge = lumen$storageBridge(blockListener);
+        LumenIncrementalStorageBridge skyBridge = lumen$storageBridge(skyListener);
+        boolean deferWorldgenSelfNotify = worldgenChunk != null && !(worldgenChunk instanceof LevelChunk) && !lumen$isTickingChunk(chunkPos);
+        boolean worldgenChunkModified = false;
+        int writtenSections = 0;
+
         for (int i = 0, size = sections.size(); i < size; i++) {
             LumenSectionData section = sections.get(i);
+            LightLayer layer = section.layer();
+            LayerLightEventListener listener = layer == LightLayer.SKY ? skyListener : blockListener;
+            if (listener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) {
+                LumenBenchmarkSupport.count("lumen.publish_direct.skippedUnsupportedLayer");
+                continue;
+            }
             SectionPos sectionPos = section.sectionPos();
-            if (canSkipUnchanged && lumen$isUnchangedRuntimeSection(section.layer(), sectionPos.asLong(), section.dataLayer())) {
+            LumenIncrementalStorageBridge targetBridge = layer == LightLayer.SKY ? skyBridge : blockBridge;
+            if (targetBridge != null && targetBridge.lumen$matchesPublishedSection(sectionPos.asLong(), section.dataLayer())) {
                 LumenBenchmarkSupport.count("lumen.publish_direct.skippedUnchanged");
                 continue;
             }
-            super.queueSectionData(section.layer(), sectionPos, section.dataLayer());
-            super.updateSectionStatus(sectionPos, false);
-            this.lumen$pendingLightNotifications.queueAffected(section.layer(), sectionPos);
+            super.queueSectionData(layer, sectionPos, section.dataLayer());
+            if (targetBridge != null) {
+                targetBridge.lumen$setSuppressInitNotifications(true);
+                try {
+                    listener.updateSectionStatus(sectionPos, false);
+                } finally {
+                    targetBridge.lumen$setSuppressInitNotifications(false);
+                }
+            } else {
+                listener.updateSectionStatus(sectionPos, false);
+            }
+            writtenSections++;
+            if (deferWorldgenSelfNotify && sectionPos.x() == chunkPos.x && sectionPos.z() == chunkPos.z) {
+                // 未下发给玩家的 ProtoChunk 直接标脏即可，避免晋升为 LevelChunk 后被延迟通知触发整块补发。
+                worldgenChunkModified = true;
+            } else {
+                this.lumen$pendingLightNotifications.queueSection(layer, sectionPos);
+            }
+        }
+        if (worldgenChunkModified) {
+            worldgenChunk.setUnsaved(true);
+            LumenBenchmarkSupport.count("lumen.publish_direct.worldgenDeferredNotify");
         }
         LumenBenchmarkSupport.recordSince("lumen.publish_direct", startedAt);
         LumenBenchmarkSupport.count("lumen.publish_direct.sections", sections.size());
+        LumenBenchmarkSupport.count("lumen.publish_direct.writtenSections", writtenSections);
     }
 
     @Unique
-    private boolean lumen$isUnchangedRuntimeSection(LightLayer layer, long sectionPos, DataLayer incoming) {
-        LumenIncrementalStorageBridge blockBridge = lumen$storageBridge(LightLayer.BLOCK);
-        if (blockBridge != null && !blockBridge.lumen$hasActiveSectionData(sectionPos)) {
+    private boolean lumen$isTickingChunk(ChunkPos chunkPos) {
+        if (this.lumen$chunkMap == null) {
             return false;
         }
-        LumenIncrementalStorageBridge skyBridge = lumen$storageBridge(LightLayer.SKY);
-        if (skyBridge != null && !skyBridge.lumen$hasActiveSectionData(sectionPos)) {
-            return false;
-        }
-        LumenIncrementalStorageBridge targetBridge = layer == LightLayer.SKY ? skyBridge : blockBridge;
-        return targetBridge != null && targetBridge.lumen$matchesPublishedSection(sectionPos, incoming);
+        ChunkHolder holder = this.lumen$chunkMap.getVisibleChunkIfPresent(chunkPos.toLong());
+        return holder != null && holder.getTickingChunk() != null;
     }
 
     @Unique
     private LumenIncrementalStorageBridge lumen$storageBridge(LightLayer layer) {
-        LayerLightEventListener listener = super.getLayerListener(layer);
+        return lumen$storageBridge(super.getLayerListener(layer));
+    }
+
+    @Unique
+    private static LumenIncrementalStorageBridge lumen$storageBridge(LayerLightEventListener listener) {
         if (listener instanceof LightEngineAccessor accessor) {
             LayerLightSectionStorage<?> storage = accessor.lumen$getStorage();
             if (storage instanceof LumenIncrementalStorageBridge bridge) {
@@ -314,7 +348,10 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
 
     @Unique
     private void lumen$notifyPublishedLightSections() {
-        this.lumen$pendingLightNotifications.drain(this.lumen$chunkSource);
+        if (!this.lumen$pendingLightNotifications.isEmpty()) {
+            LumenBenchmarkSupport.count("lumen.publish_direct.notifiedSections", this.lumen$pendingLightNotifications.size());
+            this.lumen$pendingLightNotifications.drain(this.lumen$chunkSource);
+        }
     }
 
     @Unique
@@ -384,7 +421,9 @@ public abstract class ThreadedLevelLightEngineMixin extends LevelLightEngine imp
                 batch.get(i).runnable().run();
             }
             if (batchSize > 0) {
-                super.runLightUpdates();
+                if (super.hasLightWork()) {
+                    super.runLightUpdates();
+                }
                 lumen$notifyPublishedLightSections();
             }
             for (int i = 0; i < batchSize; i++) {

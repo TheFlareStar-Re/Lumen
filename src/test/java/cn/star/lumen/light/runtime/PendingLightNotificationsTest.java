@@ -129,6 +129,50 @@ class PendingLightNotificationsTest {
     }
 
     @Test
+    void queueSectionDeduplicatesSameSectionWithoutExpandingToNeighbors() {
+        PendingLightNotifications pending = new PendingLightNotifications();
+        SectionPos center = SectionPos.of(4, 3, -2);
+        SectionPos sameChunkUpper = SectionPos.of(4, 4, -2);
+        SectionPos crossChunkNeighbor = SectionPos.of(5, 3, -2);
+
+        for (int i = 0; i < 5; i++) {
+            pending.queueSection(LightLayer.BLOCK, center);
+            pending.queueSection(LightLayer.SKY, center);
+        }
+        pending.queueSection(LightLayer.BLOCK, sameChunkUpper);
+        pending.queueSection(LightLayer.BLOCK, crossChunkNeighbor);
+
+        assertEquals(4, pending.size());
+        List<LegacyNotification> drained = new ArrayList<>();
+        LightChunkGetter getter = new LightChunkGetter() {
+            @Override
+            public LightChunk getChunkForLighting(int x, int z) {
+                return null;
+            }
+
+            @Override
+            public BlockGetter getLevel() {
+                return null;
+            }
+
+            @Override
+            public void onLightUpdate(LightLayer layer, SectionPos sectionPos) {
+                drained.add(new LegacyNotification(layer, sectionPos.asLong()));
+            }
+        };
+
+        pending.drain(getter);
+
+        assertTrue(pending.isEmpty());
+        assertEquals(List.of(
+                new LegacyNotification(LightLayer.BLOCK, center.asLong()),
+                new LegacyNotification(LightLayer.BLOCK, sameChunkUpper.asLong()),
+                new LegacyNotification(LightLayer.BLOCK, crossChunkNeighbor.asLong()),
+                new LegacyNotification(LightLayer.SKY, center.asLong())
+        ), drained);
+    }
+
+    @Test
     void allocationBenchmarkDemonstratesNearZeroOverheadPerSection() {
         ThreadMXBean bean = assertInstanceOf(ThreadMXBean.class, ManagementFactory.getThreadMXBean());
         assertTrue(bean.isThreadAllocatedMemorySupported());

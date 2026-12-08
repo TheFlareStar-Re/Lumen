@@ -7,7 +7,9 @@
   "mixins": [
     "BlockDataLayerStorageMapMixin",
     "BlockStateBaseMixin",
+    "ChunkHolderMixin",
     "ChunkMapAccessor",
+    "ChunkMapMixin",
     "ChunkSerializerMixin",
     "ClientboundLightUpdatePacketDataMixin",
     "DataLayerMixin",
@@ -15,6 +17,7 @@
     "LayerLightSectionStorageMixin",
     "LevelChunkMixin",
     "LightEngineAccessor",
+    "PlayerChunkSenderMixin",
     "ServerLevelMixin",
     "ServerChunkCacheMixin",
     "SkyDataLayerStorageMapMixin",
