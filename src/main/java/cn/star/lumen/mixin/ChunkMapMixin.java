@@ -40,4 +40,9 @@ public abstract class ChunkMapMixin {
             ((LumenChunkHolderBridge) holder).lumen$onInitialFullChunkPacket(chunk);
         }
     }
+
+    @Inject(method = "scheduleUnload", at = @At("HEAD"))
+    private void lumen$clearInitialChunkSendOnUnload(long chunkPos, ChunkHolder holder, CallbackInfo ci) {
+        ((LumenChunkHolderBridge) holder).lumen$clearInitialSendTracking();
+    }
 }

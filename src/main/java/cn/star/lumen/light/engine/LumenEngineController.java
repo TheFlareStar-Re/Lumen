@@ -299,13 +299,13 @@ public final class LumenEngineController {
         }
         runtimeManager((Level) getter.getLevel()).tick(lightEngine, getter, relighter, RUNTIME_REGION_CHUNKS, RUNTIME_HALO_CHUNKS,
                 LumenConfig.enableSky, LumenConfig.enableBlock);
-        if (regionPool.size() > 2) {
+        if (regionPool.size() > 0) {
             long idleTimeoutNanos = LumenConfig.regionIdleTimeoutNanos();
             if (idleTimeoutNanos > 0L) {
                 long now = System.nanoTime();
                 if (now - lastPoolEvictNanos >= 1_000_000_000L) {
                     lastPoolEvictNanos = now;
-                    regionPool.evictIdle(now, idleTimeoutNanos, 2);
+                    regionPool.evictIdle(now, idleTimeoutNanos, 0);
                 }
             }
         }
@@ -416,8 +416,8 @@ public final class LumenEngineController {
     }
 
     private static int worldgenPoolSize() {
-        int defaultPool = Math.min(12, Math.max(4, worldgenWorkerCount() * 2));
-        return Math.max(4, Integer.getInteger("lumen.worldgen.poolSize", defaultPool));
+        int defaultPool = Math.min(6, Math.max(2, worldgenWorkerCount()));
+        return Math.max(2, Integer.getInteger("lumen.worldgen.poolSize", defaultPool));
     }
 
     private static final class LumenWorldgenThreadFactory implements ThreadFactory {

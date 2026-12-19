@@ -5,8 +5,7 @@ import java.util.NoSuchElementException;
 public final class IntBucketQueue {
     private static final int MIN_CAPACITY = 4;
     private static final int MAX_CAPACITY = 1 << 30;
-    private static final int SHRINK_TRIGGER_CAPACITY = 65536;
-    private static final int SHRINK_TARGET_CAPACITY = 4096;
+    private static final int SHRINK_TRIGGER_CAPACITY = 1024;
     private static final int SHRINK_STREAK_LIMIT = 8;
     private static final int[] EMPTY_BUCKET = new int[0];
 
@@ -15,11 +14,15 @@ public final class IntBucketQueue {
     private final int[] tails;
     private final int[] masks;
     private final int[] shrinkStreaks;
+    private final int[] roundPeaks;
+    private final int[] windowPeaks;
     private final int baseCapacity;
+    private final int activeStart;
+    private final int shrinkTriggerCapacity;
 
     private int nonEmptyMask;
     private int touchedMask;
-    private int clearCount;
+    private int oversizedMask;
 
     public IntBucketQueue(int levels, int initialCapacity) {
         this(levels, initialCapacity, 0);
@@ -32,11 +35,15 @@ public final class IntBucketQueue {
         int activeStart = Math.max(0, Math.min(minActiveLevel, levels));
         int capacity = tableSizeFor(initialCapacity);
         this.baseCapacity = capacity;
+        this.activeStart = activeStart;
+        this.shrinkTriggerCapacity = Math.max(capacity << 1, SHRINK_TRIGGER_CAPACITY);
         this.buckets = new int[levels][];
         this.heads = new int[levels];
         this.tails = new int[levels];
         this.masks = new int[levels];
         this.shrinkStreaks = new int[levels];
+        this.roundPeaks = new int[levels];
+        this.windowPeaks = new int[levels];
 
         for (int i = 0; i < activeStart; i++) {
             buckets[i] = EMPTY_BUCKET;
@@ -49,41 +56,51 @@ public final class IntBucketQueue {
     }
 
     public void clear() {
-        boolean fullScan = (++clearCount & 15) == 0;
-        if (fullScan) {
-            for (int level = 0; level < buckets.length; level++) {
-                maybeShrinkBucket(level, tails[level]);
-                heads[level] = 0;
-                tails[level] = 0;
+        int mask = touchedMask | oversizedMask;
+        while (mask != 0) {
+            int level = Integer.numberOfTrailingZeros(mask);
+            int bit = 1 << level;
+            if ((oversizedMask & bit) != 0) {
+                maybeShrinkBucket(level, roundPeaks[level]);
+                roundPeaks[level] = 0;
             }
-        } else {
-            int mask = touchedMask;
-            while (mask != 0) {
-                int level = Integer.numberOfTrailingZeros(mask);
-                maybeShrinkBucket(level, tails[level]);
-                heads[level] = 0;
-                tails[level] = 0;
-                mask &= mask - 1;
-            }
+            heads[level] = 0;
+            tails[level] = 0;
+            mask &= mask - 1;
         }
 
         nonEmptyMask = 0;
         touchedMask = 0;
     }
 
-    private void maybeShrinkBucket(int level, int usedTail) {
-        if (buckets[level].length < SHRINK_TRIGGER_CAPACITY) {
-            shrinkStreaks[level] = 0;
-            return;
-        }
-        if (usedTail <= SHRINK_TARGET_CAPACITY) {
+    private void maybeShrinkBucket(int level, int usedPeak) {
+        int currentLength = buckets[level].length;
+        if (usedPeak <= (currentLength >>> 2)) {
+            if (usedPeak > windowPeaks[level]) {
+                windowPeaks[level] = usedPeak;
+            }
             if (++shrinkStreaks[level] >= SHRINK_STREAK_LIMIT) {
-                buckets[level] = new int[SHRINK_TARGET_CAPACITY];
-                masks[level] = SHRINK_TARGET_CAPACITY - 1;
+                int bit = 1 << level;
+                if (level < activeStart && windowPeaks[level] == 0) {
+                    buckets[level] = EMPTY_BUCKET;
+                    masks[level] = 0;
+                    oversizedMask &= ~bit;
+                } else {
+                    int target = windowPeaks[level] <= baseCapacity
+                            ? baseCapacity
+                            : tableSizeFor(windowPeaks[level] << 1);
+                    buckets[level] = new int[target];
+                    masks[level] = target - 1;
+                    if (target < shrinkTriggerCapacity) {
+                        oversizedMask &= ~bit;
+                    }
+                }
                 shrinkStreaks[level] = 0;
+                windowPeaks[level] = 0;
             }
         } else {
             shrinkStreaks[level] = 0;
+            windowPeaks[level] = 0;
         }
     }
 
@@ -102,8 +119,9 @@ public final class IntBucketQueue {
         int[] bucket = buckets[level];
         int head = heads[level];
         int tail = tails[level];
+        int size = tail - head;
 
-        if (tail - head == bucket.length) {
+        if (size == bucket.length) {
             grow(level);
             bucket = buckets[level];
             tail = tails[level];
@@ -116,6 +134,12 @@ public final class IntBucketQueue {
         int bit = 1 << level;
         nonEmptyMask |= bit;
         touchedMask |= bit;
+        if ((oversizedMask & bit) != 0) {
+            int used = size + 1;
+            if (used > roundPeaks[level]) {
+                roundPeaks[level] = used;
+            }
+        }
     }
 
     public int dequeueLevel() {
@@ -189,6 +213,9 @@ public final class IntBucketQueue {
         masks[level] = next.length - 1;
         heads[level] = 0;
         tails[level] = size;
+        if (next.length >= shrinkTriggerCapacity) {
+            oversizedMask |= 1 << level;
+        }
     }
 
     private static int tableSizeFor(int capacity) {
