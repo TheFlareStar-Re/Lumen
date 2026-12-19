@@ -18,10 +18,13 @@ public final class RegionLightDataPool {
     public synchronized RegionLightData borrowOrNull(RegionBounds bounds, boolean requireMaterialFlags) {
         int requiredVolume = bounds.volume();
         PooledEntry fallback = null;
-        for (PooledEntry entry : entries) {
+        // LIFO 复用最近释放的热条目，避免低频请求轮询刷新整池时间戳导致冷条目永不过期。
+        Iterator<PooledEntry> iterator = entries.descendingIterator();
+        while (iterator.hasNext()) {
+            PooledEntry entry = iterator.next();
             if (entry.data.bounds.volume() == requiredVolume) {
                 if ((entry.data.materialFlags != null) == requireMaterialFlags) {
-                    entries.remove(entry);
+                    iterator.remove();
                     return new RegionLightData(bounds, entry.data, requireMaterialFlags);
                 }
                 if (fallback == null) {
@@ -30,7 +33,7 @@ public final class RegionLightDataPool {
             }
         }
         if (fallback != null) {
-            entries.remove(fallback);
+            entries.removeLastOccurrence(fallback);
             return new RegionLightData(bounds, fallback.data, requireMaterialFlags);
         }
         return null;

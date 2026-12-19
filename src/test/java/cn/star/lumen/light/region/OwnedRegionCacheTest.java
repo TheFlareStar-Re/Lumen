@@ -323,11 +323,32 @@ class OwnedRegionCacheTest {
         assertEquals(2, pool.size());
 
         RegionLightData borrowed = pool.acquire(bounds(3));
-        assertSame(second.blockLight, borrowed.blockLight);
-        assertSame(second.skyLight, borrowed.skyLight);
+        assertSame(third.blockLight, borrowed.blockLight);
+        assertSame(third.skyLight, borrowed.skyLight);
         assertTrue(borrowed.dirtyBlockSections.isEmpty());
         assertTrue(borrowed.dirtySkySections.isEmpty());
         assertEquals(1, pool.size());
+
+        // 单并发高频复用时 LIFO 只触碰队尾热条目，队头冷条目仍会在空闲超时后被驱逐。
+        RegionLightData cold = pool.acquire(bounds(7));
+        pool.release(cold);
+        pool.release(borrowed);
+        assertEquals(2, pool.size());
+        long hotWindowNanos = 20_000_000L;
+        try {
+            Thread.sleep(30L);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+        RegionLightData hotBorrow = pool.acquire(bounds(8));
+        assertSame(borrowed.blockLight, hotBorrow.blockLight);
+        pool.release(hotBorrow);
+        assertEquals(1, pool.evictIdle(System.nanoTime(), hotWindowNanos, 0));
+        assertEquals(1, pool.size());
+        RegionLightData remaining = pool.acquire(bounds(9));
+        assertSame(hotBorrow.blockLight, remaining.blockLight);
+        pool.clear();
 
         RegionLightData worldgenNoFlags = pool.acquire(bounds(6), false);
         assertNull(worldgenNoFlags.materialFlags);

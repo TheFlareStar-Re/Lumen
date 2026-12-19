@@ -6,4 +6,6 @@ public interface LumenChunkHolderBridge {
     void lumen$markAwaitingInitialSend();
 
     void lumen$onInitialFullChunkPacket(LevelChunk chunk);
+
+    void lumen$clearInitialSendTracking();
 }
