@@ -2,10 +2,12 @@ package cn.star.lumen.light.storage;
 
 import cn.star.lumen.config.LumenConfig;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
@@ -331,20 +333,22 @@ public final class IncrementalSectionStorageSync {
                 }
             }
 
+            boolean removedLayers = false;
             LongIterator changedIt = changedSections.iterator();
             while (changedIt.hasNext()) {
-                syncSectionKey(changedIt.nextLong(), updatingLayers, targetLayers);
+                removedLayers |= syncSectionKey(changedIt.nextLong(), updatingLayers, targetLayers);
             }
             if (!this.dirtySections.isEmpty()) {
                 LongIterator dirtyIt = this.dirtySections.iterator();
                 while (dirtyIt.hasNext()) {
                     long key = dirtyIt.nextLong();
                     if (!changedSections.contains(key)) {
-                        syncSectionKey(key, updatingLayers, targetLayers);
+                        removedLayers |= syncSectionKey(key, updatingLayers, targetLayers);
                     }
                 }
             }
 
+            boolean removedColumns = false;
             if (this.skyStorage && updatingTop != null && this.visibleTopSections != null && !this.dirtySkyColumns.isEmpty()) {
                 OptimisticLong2IntOpenHashMap targetTop = this.visibleTopSections;
                 LongIterator colIt = this.dirtySkyColumns.iterator();
@@ -353,9 +357,20 @@ public final class IncrementalSectionStorageSync {
                     if (updatingTop.containsKey(columnNode)) {
                         targetTop.put(columnNode, updatingTop.get(columnNode));
                     } else {
+                        int prevSize = targetTop.size();
                         targetTop.remove(columnNode);
+                        if (targetTop.size() < prevSize) {
+                            removedColumns = true;
+                        }
                     }
                 }
+            }
+
+            if (removedLayers) {
+                targetLayers.maybeTrim();
+            }
+            if (removedColumns && this.visibleTopSections != null) {
+                this.visibleTopSections.maybeTrim();
             }
 
             changedSections.clear();
@@ -370,6 +385,16 @@ public final class IncrementalSectionStorageSync {
     private void activateVisibleMap(DataLayerStorageMap<?> visible, int lowestY) {
         this.access.convertToOptimistic(visible);
         this.visibleLayers = (OptimisticLong2ObjectOpenHashMap<DataLayer>) this.access.getLayerMap(visible);
+        if (this.visibleLayers != null && !this.visibleLayers.isEmpty()) {
+            ObjectIterator<Long2ObjectMap.Entry<DataLayer>> it = this.visibleLayers.long2ObjectEntrySet().fastIterator();
+            while (it.hasNext()) {
+                Long2ObjectMap.Entry<DataLayer> entry = it.next();
+                DataLayer layer = entry.getValue();
+                if (layer != null && layer.isDefinitelyHomogenous() && !(layer instanceof SharedUniformDataLayer)) {
+                    entry.setValue(UniformDataLayerBytes.sharedLayer(layer.get(0, 0, 0)));
+                }
+            }
+        }
         if (this.skyStorage) {
             this.visibleTopSections = (OptimisticLong2IntOpenHashMap) this.access.getTopSections(visible);
             this.visibleLowestY = lowestY;
@@ -399,14 +424,17 @@ public final class IncrementalSectionStorageSync {
         }
     }
 
-    private static void syncSectionKey(long sectionPos, Long2ObjectOpenHashMap<DataLayer> updatingLayers,
-                                       OptimisticLong2ObjectOpenHashMap<DataLayer> targetLayers) {
+    private static boolean syncSectionKey(long sectionPos, Long2ObjectOpenHashMap<DataLayer> updatingLayers,
+                                          OptimisticLong2ObjectOpenHashMap<DataLayer> targetLayers) {
         DataLayer layer = updatingLayers.get(sectionPos);
         if (layer != null) {
-            targetLayers.put(sectionPos, layer);
-        } else {
-            targetLayers.remove(sectionPos);
+            DataLayer visibleLayer = layer.isDefinitelyHomogenous()
+                    ? UniformDataLayerBytes.sharedLayer(layer.get(0, 0, 0))
+                    : layer;
+            targetLayers.put(sectionPos, visibleLayer);
+            return false;
         }
+        return targetLayers.remove(sectionPos) != null;
     }
 
     private static void clearSetBounded(LongOpenHashSet set) {

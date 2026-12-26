@@ -44,4 +44,46 @@ class UniformDataLayerBytesTest {
         assertSame(loadedMixed, UniformDataLayerBytes.compactIfUniform(loadedMixed));
         assertFalse(UniformDataLayerBytes.isAllZero(mixed));
     }
+
+    @Test
+    void sharedUniformDataLayerIsSingletonImmutableAndIsolatesCopyAndGetData() {
+        for (int level = 0; level < 16; level++) {
+            SharedUniformDataLayer singleton = SharedUniformDataLayer.of(level);
+            assertSame(singleton, SharedUniformDataLayer.of(level));
+            assertSame(singleton, UniformDataLayerBytes.sharedLayer(level));
+            assertSame(singleton, UniformDataLayerBytes.compactIfUniform(singleton));
+            assertSame(singleton, UniformDataLayerBytes.compactIfUniform(new DataLayer(level)));
+
+            assertTrue(singleton.isDefinitelyHomogenous());
+            assertTrue(singleton.isDefinitelyFilledWith(level));
+            assertEquals(level == 0, singleton.isEmpty());
+            assertEquals(level, singleton.get(0, 0, 0));
+            assertEquals(level, singleton.get(15, 15, 15));
+
+            assertThrows(UnsupportedOperationException.class, () -> singleton.set(1, 2, 3, 5));
+            assertThrows(UnsupportedOperationException.class, () -> singleton.fill(5));
+
+            DataLayer mutableCopy = singleton.copy();
+            assertNotSame(singleton, mutableCopy);
+            assertFalse(mutableCopy instanceof SharedUniformDataLayer);
+            int nextLevel = (level + 1) & 0xF;
+            mutableCopy.set(3, 4, 5, nextLevel);
+            assertEquals(nextLevel, mutableCopy.get(3, 4, 5));
+            assertEquals(level, singleton.get(3, 4, 5));
+
+            byte[] dataCopy = singleton.getData();
+            byte expected = (byte) (level | (level << 4));
+            assertEquals(DataLayer.SIZE, dataCopy.length);
+            assertEquals(expected, dataCopy[0]);
+            assertNotSame(UniformDataLayerBytes.forLevel(level), dataCopy);
+            dataCopy[0] = (byte) ~expected;
+            assertEquals(expected, UniformDataLayerBytes.forLevel(level)[0]);
+            assertEquals(expected, singleton.getData()[0]);
+        }
+
+        byte[] all15 = new byte[DataLayer.SIZE];
+        Arrays.fill(all15, (byte) 0xFF);
+        assertSame(SharedUniformDataLayer.of(15), UniformDataLayerBytes.compactIfUniform(new DataLayer(all15)));
+        assertSame(SharedUniformDataLayer.of(0), UniformDataLayerBytes.compactIfUniform(new DataLayer(new byte[DataLayer.SIZE])));
+    }
 }

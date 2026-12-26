@@ -4,6 +4,7 @@ import cn.star.lumen.config.LumenConfig;
 import cn.star.lumen.light.storage.IncrementalSectionStorageSync;
 import cn.star.lumen.light.storage.OptimisticLong2IntOpenHashMap;
 import cn.star.lumen.light.storage.OptimisticLong2ObjectOpenHashMap;
+import cn.star.lumen.light.storage.SharedUniformDataLayer;
 import com.sun.management.ThreadMXBean;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -249,6 +250,68 @@ class IncrementalSectionStorageSyncTest {
                 "Incremental block bytes=" + incBlockBytes + ", vanilla=" + vanillaBlockBytes);
         assertTrue(incSkyBytes * 50L < vanillaSkyBytes,
                 "Incremental sky bytes=" + incSkyBytes + ", vanilla=" + vanillaSkyBytes);
+    }
+
+    @Test
+    void unloadingNinetyPercentRemovesKeysAndTrimsVisibleMaps() {
+        final int totalColumns = 6_000;
+        final int keepColumns = 600;
+        SkyLightSectionStorage storage = new SkyLightSectionStorage(NULL_CHUNK_GETTER);
+        IncrementalSectionStorageSync sync = attachSync(storage);
+
+        long[] sections = new long[totalColumns];
+        long[] columns = new long[totalColumns];
+        for (int i = 0; i < totalColumns; i++) {
+            int cx = i % 100;
+            int cz = i / 100;
+            // 保留区与待卸载区隔开 >= 2 个区块，避免原版 3×3×3 邻接缓冲层在接壤处残留。
+            if (i >= keepColumns) {
+                cz += 10;
+            }
+            long sec = SectionPos.asLong(cx, 0, cz);
+            sections[i] = sec;
+            columns[i] = SectionPos.getZeroNode(sec);
+            storage.queueSectionData(sec, new DataLayer(7));
+            storage.updateSectionStatus(sec, false);
+        }
+        storage.markNewInconsistencies(null);
+        syncSwap(storage, sync);
+
+        Long2ObjectOpenHashMap<DataLayer> visibleLayers = storage.visibleSectionData.map;
+        Long2IntOpenHashMap visibleTop = storage.visibleSectionData.topSections;
+        assertEquals(storage.updatingSectionData.map.size(), visibleLayers.size());
+        assertEquals(storage.updatingSectionData.topSections.size(), visibleTop.size());
+        assertSame(SharedUniformDataLayer.of(7), sync.getVisibleLayer(storage.visibleSectionData, sections[0]));
+
+        Field objNField = field(Long2ObjectOpenHashMap.class, "n");
+        Field intNField = field(Long2IntOpenHashMap.class, "n");
+        int initialLayerCapacity = (int) getField(objNField, visibleLayers);
+        int initialTopCapacity = (int) getField(intNField, visibleTop);
+        assertTrue(initialLayerCapacity > 4096, "Expected initial layer capacity > 4096, got " + initialLayerCapacity);
+        assertTrue(initialTopCapacity > 4096, "Expected initial top capacity > 4096, got " + initialTopCapacity);
+
+        for (int i = keepColumns; i < totalColumns; i++) {
+            storage.queueSectionData(sections[i], null);
+            storage.updateSectionStatus(sections[i], true);
+        }
+        storage.markNewInconsistencies(null);
+        syncSwap(storage, sync);
+
+        assertEquals(storage.updatingSectionData.map.size(), visibleLayers.size());
+        assertEquals(storage.updatingSectionData.topSections.size(), visibleTop.size());
+        for (int i = keepColumns; i < totalColumns; i++) {
+            assertFalse(visibleLayers.containsKey(sections[i]));
+            assertFalse(visibleTop.containsKey(columns[i]));
+        }
+
+        int trimmedLayerCapacity = (int) getField(objNField, visibleLayers);
+        int trimmedTopCapacity = (int) getField(intNField, visibleTop);
+        assertTrue(trimmedLayerCapacity < initialLayerCapacity,
+                "Expected visibleLayers to trim from " + initialLayerCapacity + ", got " + trimmedLayerCapacity);
+        assertTrue(trimmedTopCapacity < initialTopCapacity,
+                "Expected visibleTopSections to trim from " + initialTopCapacity + ", got " + trimmedTopCapacity);
+        assertTrue(trimmedLayerCapacity <= 8192, "Expected trimmed layer capacity <= 8192, got " + trimmedLayerCapacity);
+        assertTrue(trimmedTopCapacity <= 4096, "Expected trimmed top capacity <= 4096, got " + trimmedTopCapacity);
     }
 
     private static void populateLargeTable(LayerLightSectionStorage<?> vanilla, LayerLightSectionStorage<?> inc,

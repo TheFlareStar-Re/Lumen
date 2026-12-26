@@ -22,10 +22,17 @@ public final class UniformDataLayerBytes {
         return UNIFORM[level & 0xF];
     }
 
+    public static DataLayer sharedLayer(int level) {
+        return SharedUniformDataLayer.of(level);
+    }
+
     @Nullable
     public static DataLayer compactIfUniform(@Nullable DataLayer layer) {
-        if (layer == null || layer.isDefinitelyHomogenous()) {
+        if (layer == null || layer instanceof SharedUniformDataLayer) {
             return layer;
+        }
+        if (layer.isDefinitelyHomogenous()) {
+            return sharedLayer(layer.get(0, 0, 0));
         }
         byte[] bytes = layer.getData();
         if (bytes.length != DataLayer.SIZE) {
@@ -41,7 +48,7 @@ public final class UniformDataLayerBytes {
                 return layer;
             }
         }
-        return low == 0 ? new DataLayer() : new DataLayer(low);
+        return sharedLayer(low);
     }
 
     public static boolean isAllZero(@Nullable byte[] bytes) {

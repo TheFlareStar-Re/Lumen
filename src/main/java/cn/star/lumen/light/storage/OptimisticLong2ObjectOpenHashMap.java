@@ -54,4 +54,11 @@ public final class OptimisticLong2ObjectOpenHashMap<V> extends Long2ObjectOpenHa
         }
         return RETRY;
     }
+
+    public boolean maybeTrim() {
+        if (this.n > 4096 && this.size < (this.n >>> 3)) {
+            return this.trim(Math.max(1024, this.size << 1));
+        }
+        return false;
+    }
 }

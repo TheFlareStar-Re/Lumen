@@ -60,9 +60,11 @@ public final class OwnedRegionCache {
                 recordSize();
                 return null;
             }
-            // 只转交本次准入淘汰的数组，不另设缓存外的常驻池。
+            // 只转交本次准入淘汰的数组，多余淘汰项归还池复用。
             if (reusable == null && sameShape(evicted.data().bounds, bounds)) {
                 reusable = evicted.data();
+            } else if (recyclePool != null) {
+                recyclePool.release(evicted.data());
             }
         }
         if (reusable == null && recyclePool != null) {
@@ -130,8 +132,12 @@ public final class OwnedRegionCache {
             }
         }
         while (cache.size() > Math.max(1, maxEntries) || (cache.size() > 1 && arrayBytes > maxBytes)) {
-            if (removeOldestIdleEntry() == null) {
+            RuntimeRegionState evicted = removeOldestIdleEntry();
+            if (evicted == null) {
                 break;
+            }
+            if (recyclePool != null) {
+                recyclePool.release(evicted.data());
             }
         }
         recordSize();
@@ -144,8 +150,11 @@ public final class OwnedRegionCache {
         int evicted = 0;
         for (Map.Entry<Long, RuntimeRegionState> entry : cache.entrySet()) {
             RuntimeRegionState state = entry.getValue();
-            if (!state.inUse() && nowNanos - state.lastAccessNanos() >= maxIdleNanos) {
+            if (!state.inUse() && (state.unloaded() || nowNanos - state.lastAccessNanos() >= maxIdleNanos)) {
                 if (remove(entry.getKey(), state)) {
+                    if (recyclePool != null) {
+                        recyclePool.release(state.data());
+                    }
                     LumenBenchmarkSupport.count("lumen.runtime.cache.evictedIdle");
                     evicted++;
                 }

@@ -290,8 +290,9 @@ class OwnedRegionCacheTest {
         try {
             System.clearProperty("lumen.runtime.cacheBytes");
             System.clearProperty("lumen.runtime.regionIdleTimeoutSeconds");
-            assertEquals(48, LumenConfig.cacheBudgetMB);
-            assertEquals(48L * 1024 * 1024, LumenConfig.cacheBudgetBytes());
+            assertEquals(12, LumenConfig.maxCachedRegions);
+            assertEquals(24, LumenConfig.cacheBudgetMB);
+            assertEquals(24L * 1024 * 1024, LumenConfig.cacheBudgetBytes());
             assertEquals(20, LumenConfig.regionIdleTimeoutSeconds);
             assertEquals(20_000_000_000L, LumenConfig.regionIdleTimeoutNanos());
 
@@ -372,9 +373,55 @@ class OwnedRegionCacheTest {
         assertSame(unloadedState.data().blockLight, reusedFromUnload.data().blockLight);
         assertEquals(0, pool.size());
 
-        // 空闲 TTL 淘汰必须真正释放堆内存，不能回收入池。
+        // 空闲 TTL 淘汰先回池复用，真正释放由 RegionLightDataPool.evictIdle 控制。
         assertEquals(1, cache.evictIdle(reusedFromUnload.lastAccessNanos() + 25_000_000_000L, 20_000_000_000L));
+        assertEquals(1, pool.size());
+        assertEquals(1, pool.evictIdle(System.nanoTime() + 60_000_000_000L, 20_000_000_000L, 0));
         assertEquals(0, pool.size());
+    }
+
+    @Test
+    void regionLightDataPoolReusesSpareMaterialFlagsAcrossModes() {
+        RegionLightDataPool pool = new RegionLightDataPool(2);
+        RegionLightData runtime = pool.acquire(bounds(0), true);
+        byte[] originalFlags = runtime.materialFlags;
+        assertNotNull(originalFlags);
+        pool.release(runtime);
+        assertEquals(1, pool.size());
+        assertEquals(0, pool.spareFlagsSize());
+
+        RegionLightData worldgen = pool.acquire(bounds(1), false);
+        assertNull(worldgen.materialFlags);
+        assertSame(runtime.blockLight, worldgen.blockLight);
+        assertEquals(0, pool.size());
+        assertEquals(1, pool.spareFlagsSize());
+
+        pool.release(worldgen);
+        assertEquals(1, pool.size());
+        assertEquals(1, pool.spareFlagsSize());
+
+        RegionLightData runtimeAgain = pool.acquire(bounds(2), true);
+        assertSame(worldgen.blockLight, runtimeAgain.blockLight);
+        assertSame(originalFlags, runtimeAgain.materialFlags);
+        assertEquals(0, pool.size());
+        assertEquals(0, pool.spareFlagsSize());
+
+        // 验证 spareMaterialFlags 超时驱逐与 clear。
+        pool.release(runtimeAgain);
+        RegionLightData worldgenAgain = pool.acquire(bounds(3), false);
+        assertNull(worldgenAgain.materialFlags);
+        assertEquals(1, pool.spareFlagsSize());
+        pool.evictIdle(System.nanoTime() + 60_000_000_000L, 20_000_000_000L, 1);
+        assertEquals(1, pool.spareFlagsSize());
+        pool.evictIdle(System.nanoTime() + 60_000_000_000L, 20_000_000_000L, 0);
+        assertEquals(0, pool.spareFlagsSize());
+
+        pool.release(runtimeAgain);
+        pool.acquire(bounds(4), false);
+        assertEquals(1, pool.spareFlagsSize());
+        pool.clear();
+        assertEquals(0, pool.size());
+        assertEquals(0, pool.spareFlagsSize());
     }
 
     private static void restoreProperty(String key, String value) {

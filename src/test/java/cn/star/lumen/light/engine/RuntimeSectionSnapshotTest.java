@@ -7,11 +7,40 @@ import net.minecraft.core.IdMapper;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.management.ManagementFactory;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class RuntimeSectionSnapshotTest {
+    private static final MethodHandle BORROW_SHORT;
+    private static final MethodHandle RETURN_SHORT;
+
+    static {
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            Method borrowShortMethod = RuntimeSectionSnapshot.class.getDeclaredMethod("borrowShortArray");
+            Method returnShortMethod = RuntimeSectionSnapshot.class.getDeclaredMethod("returnShortArray", short[].class);
+            borrowShortMethod.setAccessible(true);
+            returnShortMethod.setAccessible(true);
+            BORROW_SHORT = lookup.unreflect(borrowShortMethod).asType(MethodType.methodType(short[].class));
+            RETURN_SHORT = lookup.unreflect(returnShortMethod).asType(MethodType.methodType(void.class, short[].class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     @Test
     void uniformSectionResolvesMaterialOnceAndDoesNotReadLiveChanges() {
         Object air = new Object();
@@ -276,6 +305,153 @@ class RuntimeSectionSnapshotTest {
         assertEquals(LightMaterial.pack(1, 0, LightMaterial.FLAG_GLASS),
                 data.packedMaterial(data.localIndex(6, 0, 0)));
         snapshot.release();
+    }
+
+    @Test
+    void boundedPoolBorrowReturnAllocatesZeroBytesInSteadyState() throws Throwable {
+        Field shortPoolField = RuntimeSectionSnapshot.class.getDeclaredField("SHORT_POOL");
+        shortPoolField.setAccessible(true);
+        Object pool = shortPoolField.get(null);
+        Method offer = pool.getClass().getDeclaredMethod("offer", Object.class);
+        Method poll = pool.getClass().getDeclaredMethod("poll");
+        offer.setAccessible(true);
+        poll.setAccessible(true);
+
+        short[] item = new short[4096];
+        for (int i = 0; i < 1024; i++) {
+            Object existing = poll.invoke(pool);
+            if (existing == null) {
+                break;
+            }
+        }
+        assertTrue((boolean) offer.invoke(pool, (Object) item));
+
+        com.sun.management.ThreadMXBean mxBean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        boolean supported = mxBean.isThreadAllocatedMemorySupported();
+        if (supported && !mxBean.isThreadAllocatedMemoryEnabled()) {
+            mxBean.setThreadAllocatedMemoryEnabled(true);
+        }
+
+        // 固定预热满 40,000 次以跨过 HotSpot Tier 4 编译阈值，再对同一静态方法采样。
+        for (int warm = 0; warm < 20; warm++) {
+            measureShortPoolCycles(supported ? mxBean : null, item, 2_000);
+        }
+
+        if (supported) {
+            long minAllocated = Long.MAX_VALUE;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                long allocated = measureShortPoolCycles(mxBean, item, 2_000);
+                if (allocated < minAllocated) {
+                    minAllocated = allocated;
+                }
+                if (minAllocated == 0L) {
+                    break;
+                }
+            }
+            assertEquals(0L, minAllocated, "Steady-state pool borrow/return should allocate zero bytes");
+        } else {
+            measureShortPoolCycles(null, item, 2_000);
+        }
+    }
+
+    private static long measureShortPoolCycles(com.sun.management.ThreadMXBean mxBean,
+                                               short[] expected,
+                                               int iterations) throws Throwable {
+        long before = mxBean != null ? mxBean.getCurrentThreadAllocatedBytes() : 0L;
+        for (int i = 0; i < iterations; i++) {
+            short[] s = (short[]) BORROW_SHORT.invokeExact();
+            if (s != expected) {
+                throw new AssertionError("Unexpected array instance in steady state");
+            }
+            RETURN_SHORT.invokeExact(s);
+        }
+        return mxBean != null ? mxBean.getCurrentThreadAllocatedBytes() - before : 0L;
+    }
+
+    @Test
+    void boundedPoolPreventsDuplicateHandoffAndEnforcesCapacityUnderContention() throws Exception {
+        Class<?> poolClass = null;
+        for (Class<?> nested : RuntimeSectionSnapshot.class.getDeclaredClasses()) {
+            if ("BoundedArrayPool".equals(nested.getSimpleName())) {
+                poolClass = nested;
+                break;
+            }
+        }
+        assertNotNull(poolClass);
+        Constructor<?> ctor = poolClass.getDeclaredConstructor(int.class);
+        ctor.setAccessible(true);
+        Method offer = poolClass.getDeclaredMethod("offer", Object.class);
+        Method poll = poolClass.getDeclaredMethod("poll");
+        offer.setAccessible(true);
+        poll.setAccessible(true);
+
+        int capacity = 64;
+        Object pool = ctor.newInstance(capacity);
+        Set<Object> unique = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < capacity; i++) {
+            short[] arr = new short[4];
+            unique.add(arr);
+            assertTrue((boolean) offer.invoke(pool, (Object) arr));
+        }
+        assertFalse((boolean) offer.invoke(pool, (Object) new short[4]));
+
+        int threads = 8;
+        int opsPerThread = 2000;
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(threads);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicInteger dropped = new AtomicInteger();
+        Set<Object> inFlight = Collections.newSetFromMap(new IdentityHashMap<>());
+        Object lock = new Object();
+
+        for (int t = 0; t < threads; t++) {
+            new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < opsPerThread; i++) {
+                        short[] item = (short[]) poll.invoke(pool);
+                        if (item != null) {
+                            synchronized (lock) {
+                                if (!unique.contains(item)) {
+                                    throw new AssertionError("Foreign array returned from pool");
+                                }
+                                if (!inFlight.add(item)) {
+                                    throw new AssertionError("Duplicate array handoff detected");
+                                }
+                            }
+                            Thread.yield();
+                            synchronized (lock) {
+                                inFlight.remove(item);
+                            }
+                            if (!(boolean) offer.invoke(pool, (Object) item)) {
+                                dropped.incrementAndGet();
+                            }
+                        }
+                    }
+                } catch (Throwable throwable) {
+                    failure.compareAndSet(null, throwable);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
+
+        start.countDown();
+        done.await();
+        if (failure.get() != null) {
+            throw new AssertionError("Concurrent pool stress test failed", failure.get());
+        }
+
+        Set<Object> drained = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (true) {
+            Object item = poll.invoke(pool);
+            if (item == null) {
+                break;
+            }
+            assertTrue(unique.contains(item));
+            assertTrue(drained.add(item));
+        }
+        assertEquals(capacity - dropped.get(), drained.size());
     }
 
     private static PalettedContainer<Object> states(Object... values) {

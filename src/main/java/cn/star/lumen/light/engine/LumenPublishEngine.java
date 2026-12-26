@@ -116,7 +116,7 @@ public final class LumenPublishEngine {
                         continue;
                     }
                 }
-                packed = new DataLayer();
+                packed = UniformDataLayerBytes.sharedLayer(0);
             } else if (publishedLookup != null) {
                 long sectionPosLong = SectionPos.asLong(chunkPos.x, worldSectionY, chunkPos.z);
                 DataLayer existing = publishedLookup.getPublishedLayer(layer, sectionPosLong);

@@ -2,6 +2,8 @@ package net.minecraft.world.level.lighting;
 
 import cn.star.lumen.light.storage.DataLayerContentEquals;
 import cn.star.lumen.light.storage.IncrementalSectionStorageSync;
+import cn.star.lumen.light.storage.SharedUniformDataLayer;
+import cn.star.lumen.light.storage.UniformDataLayerBytes;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
@@ -186,5 +188,22 @@ class PublishUnchangedAndUniformDataLayerTest {
         assertEquals(7, storage.updatingSectionData.getLayer(sec).get(8, 8, 8));
         assertFalse(storage.updatingSectionData.getLayer(sec).isDefinitelyHomogenous());
         assertNotNull(sync);
+    }
+
+    @Test
+    void sharedUniformDataLayerMatchesContentAndIsolatesWrites() {
+        DataLayer shared0 = UniformDataLayerBytes.sharedLayer(0);
+        DataLayer shared15 = UniformDataLayerBytes.sharedLayer(15);
+        assertSame(SharedUniformDataLayer.of(0), shared0);
+        assertSame(SharedUniformDataLayer.of(15), shared15);
+        assertTrue(DataLayerContentEquals.equalsContent(shared0, new DataLayer()));
+        assertTrue(DataLayerContentEquals.equalsContent(shared15, new DataLayer(15)));
+        assertFalse(DataLayerContentEquals.equalsContent(shared0, shared15));
+
+        DataLayer mutable = shared15.copy();
+        mutable.set(0, 0, 0, 4);
+        assertEquals(4, mutable.get(0, 0, 0));
+        assertEquals(15, shared15.get(0, 0, 0));
+        assertTrue(shared15.isDefinitelyHomogenous());
     }
 }

@@ -4,6 +4,7 @@ import cn.star.lumen.light.storage.IncrementalSectionStorageSync;
 import cn.star.lumen.light.storage.LumenIncrementalStorageBridge;
 import cn.star.lumen.light.storage.LumenSkySectionQuery;
 import cn.star.lumen.light.storage.PublishedSectionMatcher;
+import cn.star.lumen.light.storage.SharedUniformDataLayer;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -109,6 +110,27 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
         M nextVisible = this.lumen$incrementalSync.swapSectionMap(this.updatingSectionData, this.visibleSectionData, this.changedSections);
         if (nextVisible != this.visibleSectionData) {
             this.visibleSectionData = nextVisible;
+        }
+    }
+
+    @Inject(method = "setStoredLevel", at = @At("HEAD"))
+    private void lumen$copySharedLayerBeforeSetStoredLevel(long blockPos, int level, CallbackInfo ci) {
+        long sectionPos = SectionPos.blockToSection(blockPos);
+        // 即使 sectionPos 已在 changedSections 中，写前也必须替换共享只读层，避免抛出 UnsupportedOperationException。
+        if (this.updatingSectionData.getLayer(sectionPos) instanceof SharedUniformDataLayer) {
+            this.updatingSectionData.copyDataLayer(sectionPos);
+            this.changedSections.add(sectionPos);
+        }
+    }
+
+    @Inject(method = "getDataLayerToWrite", at = @At("RETURN"), cancellable = true)
+    private void lumen$copySharedLayerForWrite(long sectionPos, CallbackInfoReturnable<DataLayer> cir) {
+        if (cir.getReturnValue() instanceof SharedUniformDataLayer shared) {
+            DataLayer mutable = shared.copy();
+            this.updatingSectionData.setLayer(sectionPos, mutable);
+            this.updatingSectionData.clearCache();
+            this.changedSections.add(sectionPos);
+            cir.setReturnValue(mutable);
         }
     }
 
