@@ -39,17 +39,29 @@ public final class RegionLightData {
         this(bounds, reusable, true);
     }
 
-    // 仅接收已淘汰且所有任务引用均已释放的数组；坐标和脏标记重新建立，不在此处全量清零大数组。
     RegionLightData(RegionBounds bounds, RegionLightData reusable, boolean allocateMaterialFlags) {
+        this(bounds, reusable, allocateMaterialFlags, null);
+    }
+
+    // 仅接收已淘汰且所有任务引用均已释放的数组；坐标和脏标记重新建立，不在此处全量清零大数组。
+    RegionLightData(RegionBounds bounds, RegionLightData reusable, boolean allocateMaterialFlags, byte[] spareMaterialFlags) {
         if (reusable != null && reusable.bounds.volume() != bounds.volume()) {
             throw new IllegalArgumentException("Incompatible region array capacity");
         }
         this.bounds = bounds;
         this.opacity = reusable == null ? new byte[bounds.volume()] : reusable.opacity;
         this.emission = reusable == null ? new byte[bounds.volume()] : reusable.emission;
-        this.materialFlags = allocateMaterialFlags
-                ? (reusable != null && reusable.materialFlags != null ? reusable.materialFlags : new byte[bounds.volume()])
-                : null;
+        if (allocateMaterialFlags) {
+            if (reusable != null && reusable.materialFlags != null) {
+                this.materialFlags = reusable.materialFlags;
+            } else if (spareMaterialFlags != null && spareMaterialFlags.length == bounds.volume()) {
+                this.materialFlags = spareMaterialFlags;
+            } else {
+                this.materialFlags = new byte[bounds.volume()];
+            }
+        } else {
+            this.materialFlags = null;
+        }
         this.blockLight = reusable == null ? new byte[bounds.volume()] : reusable.blockLight;
         this.skyLight = reusable == null ? new byte[bounds.volume()] : reusable.skyLight;
         int sectionCapacity = bounds.widthBlocks() / 16 * bounds.depthBlocks() / 16 * bounds.sectionCount();

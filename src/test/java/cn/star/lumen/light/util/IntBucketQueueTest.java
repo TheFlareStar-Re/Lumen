@@ -27,64 +27,114 @@ class IntBucketQueueTest {
     }
 
     @Test
-    void shrinksOversizedBucketsAfterSustainedLowUsage() throws Exception {
+    void doesNotShrinkWorkingSetAtOrBelowFloorCapacity() throws Exception {
         IntBucketQueue queue = new IntBucketQueue(16, 256, 2);
-        for (int i = 0; i < 70_000; i++) {
+        for (int i = 0; i < 4_000; i++) {
             queue.enqueueUnchecked(15, i);
         }
 
-        Field bucketsField = IntBucketQueue.class.getDeclaredField("buckets");
-        bucketsField.setAccessible(true);
-        int[][] buckets = (int[][]) bucketsField.get(queue);
-        assertTrue(buckets[15].length >= 65536);
+        int[][] buckets = buckets(queue);
+        assertEquals(4_096, buckets[15].length);
+        int[] original = buckets[15];
 
-        for (int cycle = 0; cycle < 8; cycle++) {
+        for (int cycle = 0; cycle < 128; cycle++) {
             queue.clear();
             queue.enqueueUnchecked(15, cycle);
         }
         queue.clear();
-        assertEquals(256, buckets[15].length);
+        assertSame(original, buckets[15]);
+        assertEquals(4_096, buckets[15].length);
     }
 
     @Test
-    void shrinksMediumAndUntouchedOversizedBucketsToBaseCapacity() throws Exception {
+    void alternatingPeaksAndShortLowUsageRoundsDoNotReallocate() throws Exception {
+        IntBucketQueue queue = new IntBucketQueue(16, 256, 2);
+        for (int i = 0; i < 40_000; i++) {
+            queue.enqueueUnchecked(15, i);
+        }
+
+        int[][] buckets = buckets(queue);
+        assertEquals(65_536, buckets[15].length);
+        int[] original = buckets[15];
+
+        for (int wave = 0; wave < 4; wave++) {
+            for (int cycle = 0; cycle < 63; cycle++) {
+                queue.clear();
+                queue.enqueueUnchecked(15, cycle);
+                assertSame(original, buckets[15]);
+            }
+            queue.clear();
+            for (int i = 0; i < 20_000; i++) {
+                queue.enqueueUnchecked(15, i);
+            }
+            assertSame(original, buckets[15]);
+        }
+    }
+
+    @Test
+    void shrinksGraduallyByHalvingAndStopsAtFloorCapacity() throws Exception {
+        IntBucketQueue queue = new IntBucketQueue(16, 256, 2);
+        for (int i = 0; i < 40_000; i++) {
+            queue.enqueueUnchecked(15, i);
+        }
+
+        int[][] buckets = buckets(queue);
+        assertEquals(65_536, buckets[15].length);
+        queue.clear();
+
+        for (int expected : new int[]{32_768, 16_384, 8_192, 4_096}) {
+            for (int cycle = 0; cycle < 63; cycle++) {
+                queue.clear();
+                queue.enqueueUnchecked(15, cycle);
+            }
+            queue.clear();
+            assertEquals(expected, buckets[15].length);
+        }
+
+        int[] floorArray = buckets[15];
+        for (int cycle = 0; cycle < 128; cycle++) {
+            queue.clear();
+            queue.enqueueUnchecked(15, cycle);
+        }
+        queue.clear();
+        assertSame(floorArray, buckets[15]);
+        assertEquals(4_096, buckets[15].length);
+    }
+
+    @Test
+    void shrinksMediumAndUntouchedOversizedBucketsToFloorCapacity() throws Exception {
         IntBucketQueue queue = new IntBucketQueue(16, 256, 2);
         for (int i = 0; i < 8_000; i++) {
             queue.enqueueUnchecked(14, i);
         }
-        for (int i = 0; i < 70_000; i++) {
+        for (int i = 0; i < 40_000; i++) {
             queue.enqueueUnchecked(15, i);
         }
 
-        Field bucketsField = IntBucketQueue.class.getDeclaredField("buckets");
-        bucketsField.setAccessible(true);
-        int[][] buckets = (int[][]) bucketsField.get(queue);
-        assertTrue(buckets[14].length >= 8_192);
-        assertTrue(buckets[15].length >= 65_536);
+        int[][] buckets = buckets(queue);
+        assertEquals(8_192, buckets[14].length);
+        assertEquals(65_536, buckets[15].length);
 
-        // 后续 8 轮不再 touch level 14 / 15，仍须自动回缩到 baseCapacity。
-        for (int cycle = 0; cycle < 8; cycle++) {
+        for (int cycle = 0; cycle < 64; cycle++) {
             queue.clear();
             queue.enqueueUnchecked(3, cycle);
         }
         queue.clear();
-        assertEquals(256, buckets[14].length);
-        assertEquals(256, buckets[15].length);
+        assertEquals(4_096, buckets[14].length);
+        assertEquals(32_768, buckets[15].length);
     }
 
     @Test
     void shrinksBasedOnLivePeakDepthRatherThanCumulativeEnqueues() throws Exception {
         IntBucketQueue queue = new IntBucketQueue(16, 256, 2);
-        for (int i = 0; i < 70_000; i++) {
+        for (int i = 0; i < 40_000; i++) {
             queue.enqueueUnchecked(15, i);
         }
 
-        Field bucketsField = IntBucketQueue.class.getDeclaredField("buckets");
-        bucketsField.setAccessible(true);
-        int[][] buckets = (int[][]) bucketsField.get(queue);
-        assertTrue(buckets[15].length >= 65_536);
+        int[][] buckets = buckets(queue);
+        assertEquals(65_536, buckets[15].length);
 
-        for (int cycle = 0; cycle < 8; cycle++) {
+        for (int cycle = 0; cycle < 64; cycle++) {
             queue.clear();
             for (int i = 0; i < 5_000; i++) {
                 queue.enqueueUnchecked(15, i);
@@ -92,6 +142,12 @@ class IntBucketQueueTest {
             }
         }
         queue.clear();
-        assertEquals(256, buckets[15].length);
+        assertEquals(32_768, buckets[15].length);
+    }
+
+    private static int[][] buckets(IntBucketQueue queue) throws Exception {
+        Field bucketsField = IntBucketQueue.class.getDeclaredField("buckets");
+        bucketsField.setAccessible(true);
+        return (int[][]) bucketsField.get(queue);
     }
 }

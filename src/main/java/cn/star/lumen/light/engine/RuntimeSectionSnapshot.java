@@ -22,8 +22,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Predicate;
 
 final class RuntimeSectionSnapshot<T> {
@@ -33,17 +34,14 @@ final class RuntimeSectionSnapshot<T> {
     private static final int[] LONG_POOL_LENGTHS = {64, 128, 196, 256, 342, 410, 456, 512, 586, 683, 820, 1024};
     private static final int[] LONG_POOL_CAPS = {64, 64, 64, 512, 256, 256, 256, 256, 64, 64, 64, 64};
     @SuppressWarnings("unchecked")
-    private static final ConcurrentLinkedQueue<long[]>[] LONG_POOLS = new ConcurrentLinkedQueue[LONG_POOL_LENGTHS.length];
-    private static final AtomicInteger[] LONG_POOL_SIZES = new AtomicInteger[LONG_POOL_LENGTHS.length];
+    private static final BoundedArrayPool<long[]>[] LONG_POOLS = new BoundedArrayPool[LONG_POOL_LENGTHS.length];
 
     private static final int[] INT_POOL_LENGTHS = {16, 32, 64, 128, 256};
     private static final int[] INT_POOL_CAPS = {512, 256, 256, 128, 128};
     @SuppressWarnings("unchecked")
-    private static final ConcurrentLinkedQueue<int[]>[] INT_POOLS = new ConcurrentLinkedQueue[INT_POOL_LENGTHS.length];
-    private static final AtomicInteger[] INT_POOL_SIZES = new AtomicInteger[INT_POOL_LENGTHS.length];
+    private static final BoundedArrayPool<int[]>[] INT_POOLS = new BoundedArrayPool[INT_POOL_LENGTHS.length];
 
-    private static final ConcurrentLinkedQueue<short[]> SHORT_POOL = new ConcurrentLinkedQueue<>();
-    private static final AtomicInteger SHORT_POOL_SIZE = new AtomicInteger();
+    private static final BoundedArrayPool<short[]> SHORT_POOL = new BoundedArrayPool<>(MAX_SHORT_POOLED);
 
     private static final MethodHandle GET_DATA;
     private static final MethodHandle GET_STORAGE;
@@ -52,12 +50,10 @@ final class RuntimeSectionSnapshot<T> {
 
     static {
         for (int i = 0; i < LONG_POOL_LENGTHS.length; i++) {
-            LONG_POOLS[i] = new ConcurrentLinkedQueue<>();
-            LONG_POOL_SIZES[i] = new AtomicInteger();
+            LONG_POOLS[i] = new BoundedArrayPool<>(LONG_POOL_CAPS[i]);
         }
         for (int i = 0; i < INT_POOL_LENGTHS.length; i++) {
-            INT_POOLS[i] = new ConcurrentLinkedQueue<>();
-            INT_POOL_SIZES[i] = new AtomicInteger();
+            INT_POOLS[i] = new BoundedArrayPool<>(INT_POOL_CAPS[i]);
         }
         MethodHandle dataGetter = null;
         MethodHandle storageGetter = null;
@@ -786,12 +782,79 @@ final class RuntimeSectionSnapshot<T> {
         };
     }
 
+    // Vyukov 无锁有界 MPMC 环形缓冲区，避免 ConcurrentLinkedQueue 的节点分配。
+    private static final class BoundedArrayPool<T> {
+        private final AtomicReferenceArray<T> buffer;
+        private final AtomicLongArray sequences;
+        private final AtomicLong enqueuePos = new AtomicLong();
+        private final AtomicLong dequeuePos = new AtomicLong();
+        private final int mask;
+
+        private BoundedArrayPool(int capacity) {
+            if (capacity <= 0 || (capacity & (capacity - 1)) != 0) {
+                throw new IllegalArgumentException("capacity must be a positive power of two: " + capacity);
+            }
+            this.buffer = new AtomicReferenceArray<>(capacity);
+            this.sequences = new AtomicLongArray(capacity);
+            this.mask = capacity - 1;
+            for (int i = 0; i < capacity; i++) {
+                this.sequences.set(i, i);
+            }
+        }
+
+        boolean offer(T item) {
+            AtomicLongArray seqs = this.sequences;
+            int m = this.mask;
+            long pos = enqueuePos.get();
+            for (;;) {
+                int idx = (int) (pos & m);
+                long seq = seqs.get(idx);
+                long diff = seq - pos;
+                if (diff == 0) {
+                    if (enqueuePos.compareAndSet(pos, pos + 1L)) {
+                        buffer.lazySet(idx, item);
+                        seqs.set(idx, pos + 1L);
+                        return true;
+                    }
+                    pos = enqueuePos.get();
+                } else if (diff < 0) {
+                    return false;
+                } else {
+                    pos = enqueuePos.get();
+                }
+            }
+        }
+
+        T poll() {
+            AtomicLongArray seqs = this.sequences;
+            int m = this.mask;
+            long pos = dequeuePos.get();
+            for (;;) {
+                int idx = (int) (pos & m);
+                long seq = seqs.get(idx);
+                long diff = seq - (pos + 1L);
+                if (diff == 0) {
+                    if (dequeuePos.compareAndSet(pos, pos + 1L)) {
+                        T item = buffer.get(idx);
+                        buffer.lazySet(idx, null);
+                        seqs.set(idx, pos + m + 1L);
+                        return item;
+                    }
+                    pos = dequeuePos.get();
+                } else if (diff < 0) {
+                    return null;
+                } else {
+                    pos = dequeuePos.get();
+                }
+            }
+        }
+    }
+
     private static long[] borrowLongArray(int length) {
         int bucket = longPoolIndex(length);
         if (bucket >= 0) {
             long[] pooled = LONG_POOLS[bucket].poll();
             if (pooled != null) {
-                LONG_POOL_SIZES[bucket].decrementAndGet();
                 return pooled;
             }
         }
@@ -800,12 +863,8 @@ final class RuntimeSectionSnapshot<T> {
 
     private static void returnLongArray(long[] array) {
         int bucket = longPoolIndex(array.length);
-        if (bucket >= 0 && LONG_POOL_SIZES[bucket].get() < LONG_POOL_CAPS[bucket]) {
-            if (LONG_POOL_SIZES[bucket].incrementAndGet() <= LONG_POOL_CAPS[bucket]) {
-                LONG_POOLS[bucket].offer(array);
-            } else {
-                LONG_POOL_SIZES[bucket].decrementAndGet();
-            }
+        if (bucket >= 0) {
+            LONG_POOLS[bucket].offer(array);
         }
     }
 
@@ -834,7 +893,6 @@ final class RuntimeSectionSnapshot<T> {
         if (bucket >= 0) {
             int[] pooled = INT_POOLS[bucket].poll();
             if (pooled != null) {
-                INT_POOL_SIZES[bucket].decrementAndGet();
                 return pooled;
             }
             return new int[INT_POOL_LENGTHS[bucket]];
@@ -844,31 +902,22 @@ final class RuntimeSectionSnapshot<T> {
 
     private static void returnIntArray(int[] array) {
         int bucket = intPoolIndexExact(array.length);
-        if (bucket >= 0 && INT_POOL_SIZES[bucket].get() < INT_POOL_CAPS[bucket]) {
-            if (INT_POOL_SIZES[bucket].incrementAndGet() <= INT_POOL_CAPS[bucket]) {
-                INT_POOLS[bucket].offer(array);
-            } else {
-                INT_POOL_SIZES[bucket].decrementAndGet();
-            }
+        if (bucket >= 0) {
+            INT_POOLS[bucket].offer(array);
         }
     }
 
     private static short[] borrowShortArray() {
         short[] pooled = SHORT_POOL.poll();
         if (pooled != null) {
-            SHORT_POOL_SIZE.decrementAndGet();
             return pooled;
         }
         return new short[SECTION_CELLS];
     }
 
     private static void returnShortArray(short[] array) {
-        if (array.length == SECTION_CELLS && SHORT_POOL_SIZE.get() < MAX_SHORT_POOLED) {
-            if (SHORT_POOL_SIZE.incrementAndGet() <= MAX_SHORT_POOLED) {
-                SHORT_POOL.offer(array);
-            } else {
-                SHORT_POOL_SIZE.decrementAndGet();
-            }
+        if (array.length == SECTION_CELLS) {
+            SHORT_POOL.offer(array);
         }
     }
 }
